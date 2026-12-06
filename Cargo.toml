@@ -1,6 +1,6 @@
 [package]
 name = "openwiz"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Control de luces WiZ por UDP desde la terminal"

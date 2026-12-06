@@ -1,6 +1,6 @@
 # Estado de openwiz
 
-Fecha: 2026-12-06 · Versión: 0.1.0 · Licencia: MIT
+Fecha: 2026-12-06 · Versión: 0.1.1 · Licencia: MIT
 
 ## Resumen
 
@@ -26,7 +26,7 @@ pedido del dueño hasta el día siguiente.
 ## Verificación
 
 - 179 tests: 120 de librería, 5 de alertas, 10 de engine y 44 de integración.
-- Binario 0.1.0 instalado en `~/.local/bin/openwiz`.
+- Binario 0.1.1 instalado en `~/.local/bin/openwiz`.
 - Bloque de Sway instalado y validado en esta máquina.
 - `openwiz-bg.sh` e `install-sway.sh` instalados por `install.sh`/Makefile.
 - Release `v0.1.0` publicado en GitHub con `openwiz_linux_x86_64.tar.gz`,

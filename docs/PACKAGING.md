@@ -109,7 +109,7 @@ El ebuild vive en:
 ```text
 packaging/gentoo/app-misc/openwiz/
 ├── metadata.xml
-└── openwiz-0.1.0.ebuild
+└── openwiz-0.1.1.ebuild
 ```
 
 Usa EAPI 8, `inherit cargo`, `LICENSE=MIT`, `SLOT=0` y
@@ -119,7 +119,7 @@ Usa EAPI 8, `inherit cargo`, `LICENSE=MIT`, `SLOT=0` y
 - `/usr/bin/openwiz`
 - `/usr/bin/openwiz-bg.sh`
 - `/usr/share/openwiz/install-sway.sh`
-- documentación en `/usr/share/doc/openwiz-0.1.0/`
+- documentación en `/usr/share/doc/openwiz-0.1.1/`
 
 ### Overlay local
 
@@ -146,14 +146,14 @@ Como el ebuild está en `~amd64`, aceptá la keyword:
 
 ```sh
 mkdir -p /etc/portage/package.accept_keywords
-echo '=app-misc/openwiz-0.1.0 ~amd64' \
+echo '=app-misc/openwiz-0.1.1 ~amd64' \
   >>/etc/portage/package.accept_keywords/openwiz
 ```
 
 Instalación:
 
 ```sh
-emerge --ask =app-misc/openwiz-0.1.0
+emerge --ask =app-misc/openwiz-0.1.1
 ```
 
 ### Manifest
@@ -200,7 +200,7 @@ en el ebuild. Verificá que la lista sigue coincidiendo:
 ```sh
 scripts/gen-gentoo-crates.sh |
   diff - <(sed -n '/^CRATES="$/,/^"$/p' \
-    packaging/gentoo/app-misc/openwiz/openwiz-0.1.0.ebuild |
+    packaging/gentoo/app-misc/openwiz/openwiz-0.1.1.ebuild |
     sed '1d;$d;s/^\t//')
 ```
 
@@ -433,7 +433,7 @@ sh -n scripts/bump-version.sh
 sh -n packaging/arch/scripts/gen-srcinfo.sh
 bash -n packaging/arch/PKGBUILD
 bash -n packaging/arch/openwiz-bin/PKGBUILD
-bash -n packaging/gentoo/app-misc/openwiz/openwiz-0.1.0.ebuild
+bash -n packaging/gentoo/app-misc/openwiz/openwiz-0.1.1.ebuild
 make -n -f packaging/debian/rules override_dh_auto_build
 cargo build --release --locked
 ```

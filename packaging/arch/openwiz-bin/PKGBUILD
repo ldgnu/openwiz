@@ -7,7 +7,7 @@
 # tarball, calculá su SHA-256 y reemplazá el 'SKIP' correspondiente. No
 # publiques este PKGBUILD con hashes inventados. Ver docs/PACKAGING.md.
 pkgname=openwiz-bin
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Control de luces WiZ por UDP desde la terminal (binario precompilado)"
 arch=('x86_64' 'aarch64')

@@ -6,7 +6,7 @@
 # escribe este archivo. Al crear el tag, descargá el tarball, calculá el hash y
 # reemplazá 'SKIP' por ese valor. Ver docs/PACKAGING.md, sección Arch.
 pkgname=openwiz
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Control de luces WiZ por UDP desde la terminal"
 arch=('x86_64' 'aarch64')
