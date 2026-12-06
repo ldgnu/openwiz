@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::{
     coded,
-    discovery::{self, DiscoverOptions},
+    discovery::{self, DiscoverOptions, DiscoveredLight},
     lock::Lock,
     proto::{Pilot, SetPilotParams, UdpClient},
     store::{Capabilities, Light, Store, suggested_name, validate_name},
@@ -98,11 +98,13 @@ pub struct Cli {
     pub json: bool,
 
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Abre la interfaz interactiva.
+    Tui,
     /// Lista las luces configuradas y su estado actual.
     List {
         /// Incluye luces ocultas.
@@ -219,7 +221,7 @@ pub fn parse_adjust(value: &str, what: &str) -> Result<Adjust> {
     } else {
         value.parse::<i32>().map(Adjust::Absolute)
     };
-    parsed.map_err(|_| coded(1, format!("{what} inválido «{value}»")))
+    parsed.map_err(|_| coded(2, format!("{what} inválido «{value}»")))
 }
 
 pub fn clamp_dim(value: i32) -> u8 {
@@ -247,14 +249,14 @@ pub fn parse_color(value: &str) -> Result<(u8, u8, u8)> {
             channels[index] = part
                 .trim()
                 .parse::<u8>()
-                .map_err(|_| coded(1, format!("color inválido «{value}»")))?;
+                .map_err(|_| coded(2, format!("color inválido «{value}»")))?;
         }
         return Ok((channels[0], channels[1], channels[2]));
     }
 
     let hex = value.strip_prefix('#').unwrap_or(value);
     if !hex.chars().all(|character| character.is_ascii_hexdigit()) {
-        return Err(coded(1, format!("color inválido «{value}»")));
+        return Err(coded(2, format!("color inválido «{value}»")));
     }
     let expanded = match hex.len() {
         3 => hex
@@ -262,11 +264,11 @@ pub fn parse_color(value: &str) -> Result<(u8, u8, u8)> {
             .flat_map(|character| [character, character])
             .collect::<String>(),
         6 => hex.to_string(),
-        _ => return Err(coded(1, format!("color inválido «{value}»"))),
+        _ => return Err(coded(2, format!("color inválido «{value}»"))),
     };
     let parse = |range: std::ops::Range<usize>| {
         u8::from_str_radix(&expanded[range], 16)
-            .map_err(|_| coded(1, format!("color inválido «{value}»")))
+            .map_err(|_| coded(2, format!("color inválido «{value}»")))
     };
     Ok((parse(0..2)?, parse(2..4)?, parse(4..6)?))
 }
@@ -327,7 +329,8 @@ pub fn scene_name(id: u32) -> &'static str {
 pub fn run(cli: Cli) -> Result<()> {
     let quiet = cli.quiet;
     let json = cli.json;
-    match cli.command {
+    let command = cli.command.unwrap_or(Command::Tui);
+    match command {
         Command::List { all } => command_list(json, all, quiet),
         Command::Discover { subnet, add } => command_discover(json, subnet, add, quiet),
         Command::On { light } => command_power(light.as_deref(), Some(true), false, quiet),
@@ -349,6 +352,7 @@ pub fn run(cli: Cli) -> Result<()> {
         },
         Command::Target { value } => command_target(value.as_deref(), quiet),
         Command::Key { action } => command_key(&action),
+        Command::Tui => crate::tui::run(&Store::load()?),
     }
 }
 
@@ -801,38 +805,49 @@ fn command_power(
     require_lights(&store)?;
     let indices = selected_indices(&mut store, reference)?;
     let total = indices.len();
-    let results = parallel_map(&indices, PARALLEL_LIMIT, |index| {
-        let light = &store.lights.lights[index];
-        (|| -> Result<bool> {
-            let desired = if toggle {
-                !state_client(light)?
+    let results = if toggle {
+        parallel_map(&indices, PARALLEL_LIMIT, |index| {
+            let light = &store.lights.lights[index];
+            (|| -> Result<bool> {
+                let desired = !state_client(light)?
                     .get_pilot()
                     .map_err(|error| device_error(&light.name, error))?
-                    .state
-            } else {
-                state.unwrap_or(true)
-            };
-            let params = SetPilotParams {
-                state: Some(desired),
-                ..Default::default()
-            };
-            let sent = if toggle {
-                action_client(light)?.set_pilot_once(&params)
-            } else {
-                action_client(light)?.set_pilot(&params)
-            };
-            match sent {
-                Ok(()) => Ok(desired),
-                Err(error) if toggle && error.exit_code() == 4 => {
-                    Err(uncertain_send(&light.name, "toggle", light))
+                    .state;
+                let params = SetPilotParams {
+                    state: Some(desired),
+                    ..Default::default()
+                };
+                match action_client(light)?.set_pilot_once(&params) {
+                    Ok(()) => Ok(desired),
+                    Err(error) if error.exit_code() == 4 => {
+                        Err(uncertain_send(&light.name, "toggle", light))
+                    }
+                    Err(error) => Err(device_error(&light.name, error)),
                 }
-                Err(error) => Err(device_error(&light.name, error)),
-            }
-        })()
-    });
+            })()
+        })
+    } else {
+        let desired = state.unwrap_or(true);
+        apply_idempotent(
+            &mut store,
+            &indices,
+            discover_for_macs,
+            move |store, index| {
+                let light = &store.lights.lights[index];
+                action_client(light)?
+                    .set_pilot(&SetPilotParams {
+                        state: Some(desired),
+                        ..Default::default()
+                    })
+                    .map_err(|error| device_error(&light.name, error))?;
+                Ok(desired)
+            },
+        )?
+    };
 
     let mut ok = 0;
     let mut failures = Vec::new();
+    let mut failed_indices = Vec::new();
     for (index, result) in results {
         let light = &store.lights.lights[index];
         match result {
@@ -846,8 +861,16 @@ fn command_power(
                     );
                 }
             }
-            Err(error) => failures.push(error),
+            Err(error) => {
+                if unreachable(&error) {
+                    failed_indices.push(index);
+                }
+                failures.push(error);
+            }
         }
+    }
+    if toggle && refresh_ips(&mut store, &failed_indices) {
+        store.save_lights()?;
     }
     finish(ok, total, failures)
 }
@@ -860,57 +883,66 @@ fn command_dim(value: &str, reference: Option<&str>, quiet: bool) -> Result<()> 
     let _lock = Lock::acquire()?;
 
     let total = indices.len();
-    let results = parallel_map(&indices, PARALLEL_LIMIT, |index| {
-        let light = &store.lights.lights[index];
-        (|| -> Result<Option<u8>> {
-            let relative = matches!(adjust, Adjust::Relative(_));
-            let dimming = match adjust {
-                Adjust::Absolute(value) => clamp_dim(value),
-                Adjust::Relative(delta) => {
-                    let pilot = state_client(light)?
-                        .get_pilot()
-                        .map_err(|error| device_error(&light.name, error))?;
-                    if !pilot.state {
-                        if delta < 0 {
-                            return Ok(None);
-                        }
-                        let params = SetPilotParams {
-                            state: Some(true),
-                            dimming: Some(DEFAULT_DIMMING),
+    let results = match adjust {
+        Adjust::Absolute(value) => {
+            let dimming = clamp_dim(value);
+            apply_idempotent(
+                &mut store,
+                &indices,
+                discover_for_macs,
+                move |store, index| {
+                    let light = &store.lights.lights[index];
+                    action_client(light)?
+                        .set_pilot(&SetPilotParams {
+                            dimming: Some(dimming),
                             ..Default::default()
-                        };
-                        return match action_client(light)?.set_pilot_once(&params) {
-                            Ok(()) => Ok(Some(DEFAULT_DIMMING)),
-                            Err(error) if error.exit_code() == 4 => {
-                                Err(uncertain_relative(&light.name, "dim+"))
-                            }
-                            Err(error) => Err(device_error(&light.name, error)),
-                        };
+                        })
+                        .map_err(|error| device_error(&light.name, error))?;
+                    Ok(Some(dimming))
+                },
+            )?
+        }
+        Adjust::Relative(delta) => parallel_map(&indices, PARALLEL_LIMIT, |index| {
+            let light = &store.lights.lights[index];
+            (|| -> Result<Option<u8>> {
+                let pilot = state_client(light)?
+                    .get_pilot()
+                    .map_err(|error| device_error(&light.name, error))?;
+                if !pilot.state {
+                    if delta < 0 {
+                        return Ok(None);
                     }
-                    let current = pilot.dimming.ok_or_else(|| {
-                        coded(1, format!("{}: no informó el brillo actual", light.name))
-                    })?;
-                    clamp_dim(i32::from(current) + delta)
+                    let params = SetPilotParams {
+                        state: Some(true),
+                        dimming: Some(DEFAULT_DIMMING),
+                        ..Default::default()
+                    };
+                    return match action_client(light)?.set_pilot_once(&params) {
+                        Ok(()) => Ok(Some(DEFAULT_DIMMING)),
+                        Err(error) if error.exit_code() == 4 => {
+                            Err(uncertain_relative(&light.name, "dim+"))
+                        }
+                        Err(error) => Err(device_error(&light.name, error)),
+                    };
                 }
-            };
-            let params = SetPilotParams {
-                dimming: Some(dimming),
-                ..Default::default()
-            };
-            let sent = if relative {
-                action_client(light)?.set_pilot_once(&params)
-            } else {
-                action_client(light)?.set_pilot(&params)
-            };
-            match sent {
-                Ok(()) => Ok(Some(dimming)),
-                Err(error) if relative && error.exit_code() == 4 => {
-                    Err(uncertain_relative(&light.name, value.trim()))
+                let current = pilot.dimming.ok_or_else(|| {
+                    coded(1, format!("{}: no informó el brillo actual", light.name))
+                })?;
+                let dimming = clamp_dim(i32::from(current) + delta);
+                let params = SetPilotParams {
+                    dimming: Some(dimming),
+                    ..Default::default()
+                };
+                match action_client(light)?.set_pilot_once(&params) {
+                    Ok(()) => Ok(Some(dimming)),
+                    Err(error) if error.exit_code() == 4 => {
+                        Err(uncertain_relative(&light.name, value.trim()))
+                    }
+                    Err(error) => Err(device_error(&light.name, error)),
                 }
-                Err(error) => Err(device_error(&light.name, error)),
-            }
-        })()
-    });
+            })()
+        }),
+    };
 
     let mut ok = 0;
     let mut failures = Vec::new();
@@ -938,7 +970,7 @@ fn command_dim(value: &str, reference: Option<&str>, quiet: bool) -> Result<()> 
             }
         }
     }
-    if refresh_ips(&mut store, &failed_indices) {
+    if matches!(adjust, Adjust::Relative(_)) && refresh_ips(&mut store, &failed_indices) {
         store.save_lights()?;
     }
     finish(ok, total, failures)
@@ -951,11 +983,12 @@ fn command_color(value: &str, reference: Option<&str>, quiet: bool) -> Result<()
     let (r, g, b) = parse_color(value)?;
 
     let total = indices.len();
-    let mut ok = 0;
-    let mut failures = Vec::new();
-    for index in indices {
-        let light = &store.lights.lights[index];
-        let result = (|| -> Result<()> {
+    let results = apply_idempotent(
+        &mut store,
+        &indices,
+        discover_for_macs,
+        move |store, index| {
+            let light = &store.lights.lights[index];
             action_client(light)?
                 .set_pilot(&SetPilotParams {
                     state: Some(true),
@@ -966,8 +999,13 @@ fn command_color(value: &str, reference: Option<&str>, quiet: bool) -> Result<()
                 })
                 .map_err(|error| device_error(&light.name, error))?;
             Ok(())
-        })();
+        },
+    )?;
 
+    let mut ok = 0;
+    let mut failures = Vec::new();
+    for (index, result) in results {
+        let light = &store.lights.lights[index];
         match result {
             Ok(()) => {
                 ok += 1;
@@ -989,40 +1027,49 @@ fn command_temp(value: &str, reference: Option<&str>, quiet: bool) -> Result<()>
     let _lock = Lock::acquire()?;
 
     let total = indices.len();
-    let results = parallel_map(&indices, PARALLEL_LIMIT, |index| {
-        let light = &store.lights.lights[index];
-        (|| -> Result<u16> {
-            let relative = matches!(adjust, Adjust::Relative(_));
-            let (min, max) = temp_bounds(light);
-            let temp = match adjust {
-                Adjust::Absolute(value) => clamp_temp(value, min, max),
-                Adjust::Relative(delta) => {
-                    let pilot = state_client(light)?
-                        .get_pilot()
-                        .map_err(|error| device_error(&light.name, error))?;
-                    let current = current_temp_or_default(&pilot, light);
-                    clamp_temp(i32::from(current) + delta, min, max)
+    let results = match adjust {
+        Adjust::Absolute(value) => apply_idempotent(
+            &mut store,
+            &indices,
+            discover_for_macs,
+            move |store, index| {
+                let light = &store.lights.lights[index];
+                let (min, max) = temp_bounds(light);
+                let temp = clamp_temp(value, min, max);
+                action_client(light)?
+                    .set_pilot(&SetPilotParams {
+                        state: Some(true),
+                        temp: Some(temp),
+                        ..Default::default()
+                    })
+                    .map_err(|error| device_error(&light.name, error))?;
+                Ok(temp)
+            },
+        )?,
+        Adjust::Relative(delta) => parallel_map(&indices, PARALLEL_LIMIT, |index| {
+            let light = &store.lights.lights[index];
+            (|| -> Result<u16> {
+                let pilot = state_client(light)?
+                    .get_pilot()
+                    .map_err(|error| device_error(&light.name, error))?;
+                let (min, max) = temp_bounds(light);
+                let current = current_temp_or_default(&pilot, light);
+                let temp = clamp_temp(i32::from(current) + delta, min, max);
+                let params = SetPilotParams {
+                    state: Some(true),
+                    temp: Some(temp),
+                    ..Default::default()
+                };
+                match action_client(light)?.set_pilot_once(&params) {
+                    Ok(()) => Ok(temp),
+                    Err(error) if error.exit_code() == 4 => {
+                        Err(uncertain_relative(&light.name, value.trim()))
+                    }
+                    Err(error) => Err(device_error(&light.name, error)),
                 }
-            };
-            let params = SetPilotParams {
-                state: Some(true),
-                temp: Some(temp),
-                ..Default::default()
-            };
-            let sent = if relative {
-                action_client(light)?.set_pilot_once(&params)
-            } else {
-                action_client(light)?.set_pilot(&params)
-            };
-            match sent {
-                Ok(()) => Ok(temp),
-                Err(error) if relative && error.exit_code() == 4 => {
-                    Err(uncertain_relative(&light.name, value.trim()))
-                }
-                Err(error) => Err(device_error(&light.name, error)),
-            }
-        })()
-    });
+            })()
+        }),
+    };
 
     let mut ok = 0;
     let mut failures = Vec::new();
@@ -1044,7 +1091,7 @@ fn command_temp(value: &str, reference: Option<&str>, quiet: bool) -> Result<()>
             }
         }
     }
-    if refresh_ips(&mut store, &failed_indices) {
+    if matches!(adjust, Adjust::Relative(_)) && refresh_ips(&mut store, &failed_indices) {
         store.save_lights()?;
     }
     finish(ok, total, failures)
@@ -1067,40 +1114,51 @@ fn command_scene(value: &str, reference: Option<&str>, quiet: bool) -> Result<()
     };
 
     let total = indices.len();
-    let results = parallel_map(&indices, PARALLEL_LIMIT, |index| {
-        let light = &store.lights.lights[index];
-        (|| -> Result<u32> {
-            let current = if needs_current {
-                Some(
+    let results = if needs_current {
+        parallel_map(&indices, PARALLEL_LIMIT, |index| {
+            let light = &store.lights.lights[index];
+            (|| -> Result<u32> {
+                let current = Some(
                     state_client(light)?
                         .get_pilot()
                         .map_err(|error| device_error(&light.name, error))?
                         .scene_id
                         .unwrap_or(0),
-                )
-            } else {
-                None
-            };
-            let scene = parse_scene(value, current)?;
-            let params = SetPilotParams {
-                state: Some(true),
-                scene_id: Some(scene),
-                ..Default::default()
-            };
-            let sent = if needs_current {
-                action_client(light)?.set_pilot_once(&params)
-            } else {
-                action_client(light)?.set_pilot(&params)
-            };
-            match sent {
-                Ok(()) => Ok(scene),
-                Err(error) if needs_current && error.exit_code() == 4 => {
-                    Err(uncertain_relative(&light.name, value.trim()))
+                );
+                let scene = parse_scene(value, current)?;
+                let params = SetPilotParams {
+                    state: Some(true),
+                    scene_id: Some(scene),
+                    ..Default::default()
+                };
+                match action_client(light)?.set_pilot_once(&params) {
+                    Ok(()) => Ok(scene),
+                    Err(error) if error.exit_code() == 4 => {
+                        Err(uncertain_relative(&light.name, value.trim()))
+                    }
+                    Err(error) => Err(device_error(&light.name, error)),
                 }
-                Err(error) => Err(device_error(&light.name, error)),
-            }
-        })()
-    });
+            })()
+        })
+    } else {
+        let scene = parse_scene(value, None)?;
+        apply_idempotent(
+            &mut store,
+            &indices,
+            discover_for_macs,
+            move |store, index| {
+                let light = &store.lights.lights[index];
+                action_client(light)?
+                    .set_pilot(&SetPilotParams {
+                        state: Some(true),
+                        scene_id: Some(scene),
+                        ..Default::default()
+                    })
+                    .map_err(|error| device_error(&light.name, error))?;
+                Ok(scene)
+            },
+        )?
+    };
 
     let mut ok = 0;
     let mut failures = Vec::new();
@@ -1122,7 +1180,7 @@ fn command_scene(value: &str, reference: Option<&str>, quiet: bool) -> Result<()
             }
         }
     }
-    if refresh_ips(&mut store, &failed_indices) {
+    if needs_current && refresh_ips(&mut store, &failed_indices) {
         store.save_lights()?;
     }
     finish(ok, total, failures)
@@ -1327,7 +1385,7 @@ fn command_key(action: &str) -> Result<()> {
     let target = target::active_target(&store.lights.lights, &store.config.settings.target);
     let indices = target::indices_for(&store.lights.lights, &target);
     if indices.is_empty() {
-        return Err(coded(2, "el target activo no tiene luces"));
+        return Err(coded(1, "el target activo no tiene luces"));
     }
     ensure_ip_conflicts(&mut store, &indices)?;
 
@@ -1344,53 +1402,36 @@ fn command_key(action: &str) -> Result<()> {
     };
 
     let total = indices.len();
-    let results = parallel_map(&indices, PARALLEL_LIMIT, |index| {
-        apply_key(&store, index, &action)
-    });
+    let results = if action.idempotent() {
+        apply_idempotent(&mut store, &indices, discover_for_macs, |store, index| {
+            apply_key(store, index, &action)
+        })?
+    } else {
+        parallel_map(&indices, PARALLEL_LIMIT, |index| {
+            apply_key(&store, index, &action)
+        })
+    };
+
     let mut ok = 0_usize;
     let mut failures = Vec::new();
+    let mut failed_indices = Vec::new();
     for (index, result) in results {
         match result {
             Ok(()) => ok += 1,
-            Err(error) => failures.push((index, error)),
-        }
-    }
-
-    // Solo las acciones absolutas e idempotentes pueden reintentarse. Las
-    // relativas/de estado ya usaron un único envío y jamás se repiten.
-    if action.idempotent() && !failures.is_empty() {
-        let mut retry_indices = Vec::new();
-        let mut other_failures = Vec::new();
-        for (index, error) in failures {
-            if unreachable(&error) {
-                retry_indices.push(index);
-            } else {
-                other_failures.push(error);
-            }
-        }
-
-        if !retry_indices.is_empty() {
-            let changed = refresh_ips(&mut store, &retry_indices);
-            let retries = parallel_map(&retry_indices, PARALLEL_LIMIT, |index| {
-                apply_key(&store, index, &action)
-            });
-            for (_, result) in retries {
-                match result {
-                    Ok(()) => ok += 1,
-                    Err(error) => other_failures.push(error),
+            Err(error) => {
+                if unreachable(&error) {
+                    failed_indices.push(index);
                 }
-            }
-            if changed {
-                store.save_lights()?;
+                failures.push(error);
             }
         }
-        failures = other_failures
-            .into_iter()
-            .map(|error| (usize::MAX, error))
-            .collect();
     }
 
-    let failures = failures.into_iter().map(|(_, error)| error).collect();
+    // Las relativas nunca se reaplican; solo actualizamos la IP para que el
+    // próximo intento del usuario salga bien.
+    if !action.idempotent() && refresh_ips(&mut store, &failed_indices) {
+        store.save_lights()?;
+    }
     finish(ok, total, failures)
 }
 
@@ -1623,9 +1664,7 @@ fn ip_conflict(store: &Store, index: usize) -> Option<String> {
         .lights
         .iter()
         .enumerate()
-        .any(|(other_index, other)| {
-            other_index != index && !other.hidden && other.last_ip.as_deref() == Some(ip)
-        })
+        .any(|(other_index, other)| other_index != index && other.last_ip.as_deref() == Some(ip))
         .then(|| ip.to_string())
 }
 
@@ -1640,7 +1679,7 @@ fn ensure_ip_conflicts(store: &mut Store, indices: &[usize]) -> Result<()> {
     }
 
     let options = DiscoverOptions {
-        timeout: Duration::from_millis(1500),
+        timeout: Duration::from_millis(800),
         probe_ips: known_ips(store),
         subnet: None,
         quiet: true,
@@ -1673,7 +1712,7 @@ fn selected_indices(store: &mut Store, reference: Option<&str>) -> Result<Vec<us
     };
     let indices = target::indices_for(&store.lights.lights, &target);
     if indices.is_empty() {
-        return Err(coded(2, "el target seleccionado no tiene luces"));
+        return Err(coded(1, "el target seleccionado no tiene luces"));
     }
     ensure_ip_conflicts(store, &indices)?;
     Ok(indices)
@@ -1682,7 +1721,7 @@ fn selected_indices(store: &mut Store, reference: Option<&str>) -> Result<Vec<us
 fn require_lights(store: &Store) -> Result<()> {
     if store.lights.lights.is_empty() {
         return Err(coded(
-            2,
+            1,
             "no hay luces configuradas; ejecutá `openwiz discover --add`",
         ));
     }
@@ -1739,33 +1778,140 @@ fn finish(ok: usize, total: usize, failures: Vec<anyhow::Error>) -> Result<()> {
     ))
 }
 
-fn refresh_ips(store: &mut Store, indices: &[usize]) -> bool {
-    if indices.is_empty() {
-        return false;
+fn discover_for_macs(store: &Store, macs: &[String]) -> Vec<DiscoveredLight> {
+    if macs.is_empty() {
+        return Vec::new();
     }
-    let requested: HashSet<String> = indices
-        .iter()
-        .map(|index| store.lights.lights[*index].mac.clone())
-        .collect();
     let options = DiscoverOptions {
-        timeout: Duration::from_millis(1500),
+        timeout: Duration::from_millis(800),
         probe_ips: known_ips(store),
         subnet: None,
         quiet: true,
     };
-    let Ok(found) = discovery::discover(&options) else {
+    discovery::discover(&options)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|light| macs.contains(&light.mac))
+        .collect()
+}
+
+/// Aplica una operación idempotente y, si falla por inalcanzable (4), hace un
+/// discovery acotado por MAC y reintenta exactamente una vez con la IP nueva.
+fn apply_idempotent<T, F, D>(
+    store: &mut Store,
+    indices: &[usize],
+    discover: D,
+    apply: F,
+) -> Result<Vec<(usize, Result<T>)>>
+where
+    T: Send,
+    F: Fn(&Store, usize) -> Result<T> + Sync,
+    D: FnOnce(&Store, &[String]) -> Vec<DiscoveredLight>,
+{
+    let mut results = parallel_map(indices, PARALLEL_LIMIT, |index| apply(store, index));
+
+    let retry_indices: Vec<usize> = results
+        .iter()
+        .filter_map(|(index, result)| match result {
+            Err(error) if unreachable(error) => Some(*index),
+            _ => None,
+        })
+        .collect();
+    if retry_indices.is_empty() {
+        return Ok(results);
+    }
+
+    let macs: Vec<String> = retry_indices
+        .iter()
+        .map(|index| store.lights.lights[*index].mac.clone())
+        .collect();
+    let found = discover(store, &macs);
+    let found_macs: HashSet<String> = found.iter().map(|light| light.mac.clone()).collect();
+    let mut blocked: HashSet<String> = HashSet::new();
+    let mut changed = false;
+    for light in &found {
+        if let Some(index) = store.find_by_mac(&light.mac) {
+            let ip = light.ip.to_string();
+            if ip_owner(store, &ip, Some(index)).is_some() {
+                // No pisamos otra MAC ni mandamos a ciegas: el reintento falla 2.
+                blocked.insert(light.mac.clone());
+            } else {
+                changed |= set_light_ip(store, index, &ip);
+            }
+        }
+    }
+    if changed {
+        store.save_lights()?;
+    }
+
+    let mut retry = Vec::new();
+    for index in retry_indices {
+        let mac = store.lights.lights[index].mac.clone();
+        if !found_macs.contains(&mac) {
+            continue;
+        }
+        if blocked.contains(&mac) {
+            if let Some((_, result)) = results.iter_mut().find(|(slot, _)| *slot == index) {
+                *result = Err(coded(
+                    2,
+                    format!(
+                        "conflicto de IP: «{}» no se reintenta porque la IP descubierta pertenece a otra luz",
+                        store.lights.lights[index].name
+                    ),
+                ));
+            }
+            continue;
+        }
+        if let Some(ip) = ip_conflict(store, index) {
+            if let Some((_, result)) = results.iter_mut().find(|(slot, _)| *slot == index) {
+                *result = Err(coded(
+                    2,
+                    format!(
+                        "conflicto de IP: «{}» no se reintenta porque {ip} pertenece a otra luz",
+                        store.lights.lights[index].name
+                    ),
+                ));
+            }
+            continue;
+        }
+        retry.push(index);
+    }
+    if retry.is_empty() {
+        return Ok(results);
+    }
+
+    let retried = parallel_map(&retry, PARALLEL_LIMIT, |index| apply(store, index));
+    for (index, result) in retried {
+        if let Some((_, slot)) = results.iter_mut().find(|(slot, _)| *slot == index) {
+            *slot = result;
+        }
+    }
+    Ok(results)
+}
+
+fn refresh_ips(store: &mut Store, indices: &[usize]) -> bool {
+    refresh_ips_with(store, indices, discover_for_macs)
+}
+
+fn refresh_ips_with<D>(store: &mut Store, indices: &[usize], discover: D) -> bool
+where
+    D: FnOnce(&Store, &[String]) -> Vec<DiscoveredLight>,
+{
+    if indices.is_empty() {
         return false;
-    };
+    }
+    let requested: Vec<String> = indices
+        .iter()
+        .map(|index| store.lights.lights[*index].mac.clone())
+        .collect();
+    let found = discover(store, &requested);
     let mut changed = false;
     for light in found {
         if !requested.contains(&light.mac) {
             continue;
         }
-        if let Some(index) = store.find_by_mac(&light.mac)
-            && store.lights.lights[index].last_ip.as_deref() != Some(&light.ip.to_string())
-        {
-            store.lights.lights[index].last_ip = Some(light.ip.to_string());
-            changed = true;
+        if let Some(index) = store.find_by_mac(&light.mac) {
+            changed |= set_light_ip(store, index, &light.ip.to_string());
         }
     }
     changed
@@ -2069,6 +2215,172 @@ mod tests {
         // La resolución de MAC vive en target/store; acá solo se valida que un
         // color con separadores no se confunda con una MAC.
         assert_eq!(crate::store::normalize_mac("255,0,0"), None);
+    }
+
+    use std::{
+        path::PathBuf,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
+
+    use crate::store::{Config, LightsFile, Paths};
+
+    static RETRY_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn retry_store(mac: &str, old_ip: &str) -> (Store, PathBuf) {
+        let nonce = RETRY_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("openwiz-retry-{}-{nonce}", std::process::id()));
+        let paths = Paths::new(root.join("config"), root.join("cache"));
+        let light = Light {
+            id: "prueba".to_string(),
+            name: "Prueba".to_string(),
+            mac: mac.to_string(),
+            last_ip: Some(old_ip.to_string()),
+            order: 10,
+            ..Default::default()
+        };
+        let store = Store {
+            paths,
+            config: Config::default(),
+            lights: LightsFile {
+                schema_version: 1,
+                lights: vec![light],
+                extra: Default::default(),
+            },
+        };
+        (store, root)
+    }
+
+    fn discovered(mac: &str, ip: &str) -> DiscoveredLight {
+        DiscoveredLight {
+            ip: ip.parse().unwrap(),
+            mac: mac.to_string(),
+            pilot: Pilot {
+                mac: mac.to_string(),
+                ..Default::default()
+            },
+            system: None,
+            model: None,
+        }
+    }
+
+    fn retry_once<T>(value: T)
+    where
+        T: Clone + Send + Sync + PartialEq + std::fmt::Debug + 'static,
+    {
+        let mac = "a8bb50fa61f0";
+        let (mut store, root) = retry_store(mac, "192.0.2.10");
+        let expected = value.clone();
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let calls_apply = Arc::clone(&calls);
+        let results = apply_idempotent(
+            &mut store,
+            &[0],
+            |_store, _macs| vec![discovered(mac, "192.0.2.20")],
+            move |store, index| {
+                let ip = store.lights.lights[index]
+                    .last_ip
+                    .clone()
+                    .unwrap_or_default();
+                calls_apply.lock().unwrap().push(ip.clone());
+                if ip == "192.0.2.10" {
+                    Err(coded(4, "timeout"))
+                } else {
+                    Ok(value.clone())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1.as_ref().unwrap(), &expected);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["192.0.2.10".to_string(), "192.0.2.20".to_string()]
+        );
+        assert_eq!(
+            store.lights.lights[0].last_ip.as_deref(),
+            Some("192.0.2.20")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn on_rediscovers_when_last_ip_is_stale() {
+        retry_once(true);
+    }
+
+    #[test]
+    fn color_rediscovers_when_last_ip_is_stale() {
+        retry_once(());
+    }
+
+    #[test]
+    fn dim_absolute_rediscovers_and_reapplies() {
+        retry_once(40_u8);
+    }
+
+    #[test]
+    fn scene_absolute_rediscovers_and_reapplies() {
+        retry_once(11_u32);
+    }
+
+    #[test]
+    fn key_preset_rediscovers_once() {
+        retry_once(());
+    }
+
+    #[test]
+    fn key_on_after_wrong_ip_retries() {
+        retry_once(true);
+    }
+
+    #[test]
+    fn runtime_ip_conflict_blocks_retry() {
+        let mac = "a8bb50fa61f0";
+        let (mut store, root) = retry_store(mac, "192.0.2.10");
+        store.lights.lights.push(Light {
+            id: "dos".to_string(),
+            name: "Dos".to_string(),
+            mac: "a8bb50fa61f1".to_string(),
+            last_ip: Some("192.0.2.10".to_string()),
+            order: 20,
+            ..Default::default()
+        });
+        let calls = Arc::new(Mutex::new(0_usize));
+        let calls_apply = Arc::clone(&calls);
+        let results = apply_idempotent(
+            &mut store,
+            &[1],
+            |_store, _macs| vec![discovered("a8bb50fa61f1", "192.0.2.10")],
+            move |_store, _index| -> Result<()> {
+                *calls_apply.lock().unwrap() += 1;
+                Err(coded(4, "timeout"))
+            },
+        )
+        .unwrap();
+        assert_eq!(*calls.lock().unwrap(), 1, "no debe reintentar a ciegas");
+        let error = results[0].1.as_ref().unwrap_err();
+        assert_eq!(crate::exit_code(error), 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn relative_does_not_reapply_after_rediscovery() {
+        let mac = "a8bb50fa61f0";
+        let (mut store, root) = retry_store(mac, "192.0.2.10");
+        let changed = refresh_ips_with(&mut store, &[0], |_store, _macs| {
+            vec![discovered(mac, "192.0.2.20")]
+        });
+        assert!(changed);
+        assert_eq!(
+            store.lights.lights[0].last_ip.as_deref(),
+            Some("192.0.2.20")
+        );
+        // No hay ninguna operación de aplicación en este camino: solo refresh.
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

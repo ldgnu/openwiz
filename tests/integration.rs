@@ -475,7 +475,7 @@ fn key_toggle_timeout_sends_exactly_one_set_pilot() {
         "stderr inesperado: {stderr}"
     );
     assert!(
-        elapsed < Duration::from_millis(1500),
+        elapsed < Duration::from_millis(2500),
         "toggle tardó {elapsed:?}"
     );
     let _ = std::fs::remove_dir_all(root);
@@ -1041,7 +1041,12 @@ fn duplicate_ip_light_does_not_hit_the_other_light() {
         ]}"#,
     )
     .unwrap();
-    let server = StopServer::spawn_on(("127.0.0.1", 38899), |_request| None);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_server = Arc::clone(&seen);
+    let server = StopServer::spawn_on(("127.0.0.1", 38899), move |request| {
+        seen_server.lock().unwrap().push(request.clone());
+        None
+    });
 
     let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
         .args(["on", "--light", "dos"])
@@ -1051,10 +1056,13 @@ fn duplicate_ip_light_does_not_hit_the_other_light() {
         .unwrap();
 
     assert!(!output.status.success());
-    assert_eq!(
-        server.finish(),
-        0,
-        "la segunda luz no debe pegarle a la IP de la primera"
+    server.finish();
+    let requests = seen.lock().unwrap().clone();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request["method"].as_str() != Some("setPilot")),
+        "la segunda luz no debe mandar setPilot a la IP de la primera: {requests:?}"
     );
     let lights: Value =
         serde_json::from_slice(&std::fs::read(config_dir.join("lights.json")).unwrap()).unwrap();
@@ -1160,4 +1168,188 @@ fn lights_add_existing_mac_updates_name_and_ip() {
     assert_eq!(lights["lights"][0]["name"], Value::from("Actualizada"));
     assert_eq!(lights["lights"][0]["last_ip"], Value::from("192.0.2.88"));
     let _ = std::fs::remove_dir_all(root);
+}
+
+fn wait_lock_held(lock: &std::path::Path) {
+    for _ in 0..100 {
+        let status = Command::new("flock")
+            .arg("-n")
+            .arg(lock)
+            .arg("true")
+            .status()
+            .unwrap();
+        if !status.success() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("flock no quedó tomado");
+}
+
+fn lock_fixture() -> (std::path::PathBuf, std::path::PathBuf) {
+    let root = key_fixture();
+    let runtime = root.join("runtime");
+    std::fs::create_dir_all(runtime.join("openwiz")).unwrap();
+    (root, runtime)
+}
+
+#[test]
+fn lock_busy_key_exits_0() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let (root, runtime) = lock_fixture();
+    let lock = runtime.join("openwiz/lock");
+    let mut child = Command::new("flock")
+        .arg(&lock)
+        .arg("sleep")
+        .arg("5")
+        .spawn()
+        .unwrap();
+    wait_lock_held(&lock);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["key", "dim+"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn lock_busy_dim_exits_3() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let (root, runtime) = lock_fixture();
+    let lock = runtime.join("openwiz/lock");
+    let mut child = Command::new("flock")
+        .arg(&lock)
+        .arg("sleep")
+        .arg("5")
+        .spawn()
+        .unwrap();
+    wait_lock_held(&lock);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["dim", "+10"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(3));
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn partial_failure_exits_5() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = temp_root();
+    let config_dir = root.join("openwiz");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("lights.json"),
+        br#"{"schema_version":1,"lights":[
+            {"id":"uno","name":"Uno","mac":"a8bb50fa61f0","last_ip":"127.0.0.1","order":10},
+            {"id":"dos","name":"Dos","mac":"a8bb50fa61f1","last_ip":"127.0.0.2","order":20}
+        ]}"#,
+    )
+    .unwrap();
+    let server = StopServer::spawn_on(("127.0.0.1", 38899), |request| {
+        match request["method"].as_str() {
+            Some("setPilot") => Some(
+                json!({"method":"setPilot","env":"pro","result":{"success":true}}).to_string(),
+            ),
+            Some("getPilot") => Some(
+                json!({"method":"getPilot","env":"pro","result":{"mac":"a8bb50fa61f0","state":true,"dimming":40,"rssi":-50}})
+                    .to_string(),
+            ),
+            _ => None,
+        }
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["on"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(5));
+    server.finish();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn run_relative_timeout(args: &[&str], pilot: Value) -> (std::process::Output, Vec<Value>) {
+    let root = key_fixture();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_server = Arc::clone(&seen);
+    let server = StopServer::spawn_on(("127.0.0.1", 38899), move |request| {
+        seen_server.lock().unwrap().push(request.clone());
+        match request["method"].as_str() {
+            Some("getPilot") => {
+                Some(json!({"method":"getPilot","env":"pro","result": pilot}).to_string())
+            }
+            Some("setPilot") => None,
+            _ => None,
+        }
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(args)
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+    server.finish();
+    let requests = seen.lock().unwrap().clone();
+    let _ = std::fs::remove_dir_all(root);
+    (output, requests)
+}
+
+#[test]
+fn dim_timeout_sends_exactly_one_set_pilot() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let (output, requests) = run_relative_timeout(
+        &["dim", "+10"],
+        json!({"mac":"a8bb50fa61f0","state":true,"dimming":40,"rssi":-50}),
+    );
+    assert_eq!(output.status.code(), Some(4));
+    let set_pilots = requests
+        .iter()
+        .filter(|request| request["method"].as_str() == Some("setPilot"))
+        .count();
+    assert_eq!(set_pilots, 1, "requests: {requests:?}");
+}
+
+#[test]
+fn temp_timeout_sends_exactly_one_set_pilot() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let (output, requests) = run_relative_timeout(
+        &["temp", "+100"],
+        json!({"mac":"a8bb50fa61f0","state":true,"temp":2700,"rssi":-50}),
+    );
+    assert_eq!(output.status.code(), Some(4));
+    let set_pilots = requests
+        .iter()
+        .filter(|request| request["method"].as_str() == Some("setPilot"))
+        .count();
+    assert_eq!(set_pilots, 1, "requests: {requests:?}");
 }

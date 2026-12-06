@@ -10,9 +10,11 @@ repository = "https://github.com/ldgnu/openwiz"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
 dirs = "6"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
+ratatui = "0.30"
 serde_json = "1"
 toml = "0.9"
 

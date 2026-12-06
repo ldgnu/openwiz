@@ -5,10 +5,12 @@
 
 pub mod cli;
 pub mod discovery;
+pub mod engine;
 pub mod lock;
 pub mod proto;
 pub mod store;
 pub mod target;
+pub mod tui;
 
 use std::fmt;
 

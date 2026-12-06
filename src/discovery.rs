@@ -354,6 +354,33 @@ mod tests {
     }
 
     #[test]
+    fn discovery_two_responders_dedupes_by_mac() {
+        // Alcance: se prueba la lógica de dedupe/orden con dos respuestas
+        // parseadas como si vinieran de dos sockets loopback distintos. El
+        // broadcast real no se usa para evitar tests no deterministas.
+        let first = parse_probe(
+            br#"{"method":"getPilot","env":"pro","result":{"mac":"a8bb50fa61f0","state":true}}"#,
+            "127.0.0.2".parse().unwrap(),
+        )
+        .unwrap();
+        let second = parse_probe(
+            br#"{"method":"getPilot","env":"pro","result":{"mac":"a8bb50fa61f0","state":true}}"#,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .unwrap();
+        let other = parse_probe(
+            br#"{"method":"getPilot","env":"pro","result":{"mac":"a8bb50fa61f1","state":false}}"#,
+            "127.0.0.3".parse().unwrap(),
+        )
+        .unwrap();
+        let result = dedupe_and_sort(vec![first, other, second]);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].mac, "a8bb50fa61f0");
+        assert_eq!(result[0].ip, "127.0.0.1".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(result[1].mac, "a8bb50fa61f1");
+    }
+
+    #[test]
     fn dedupe_keeps_lowest_ip_and_sorts_numerically() {
         let lights = vec![
             found("aa0000000002", "192.168.100.30"),
