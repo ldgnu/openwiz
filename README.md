@@ -5,7 +5,7 @@ interactivo y un CLI para scripting y atajos de teclado.
 
 ## Estado
 
-Versión 0.1.1 (MIT). El core está aprobado por review, la TUI y las alertas
+Versión 0.1.2 (MIT). El core está aprobado por review, la TUI y las alertas
 están completas, y el bloque de Sway está instalado y validado en la máquina de
 desarrollo. La suite suma 179 tests. Hay un release `v0.1.0` con binarios
 x86_64/aarch64 y `.deb`; AUR y el overlay de Gentoo todavía no están publicados.
