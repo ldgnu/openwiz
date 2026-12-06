@@ -197,12 +197,55 @@ impl Default for Settings {
 }
 
 /// Valores por defecto para futuras alertas/notificaciones.
+///
+/// El horario define qué canales se usan durante el día y durante la noche:
+/// la ventana nocturna empieza en `night_start` y termina en `night_end`
+/// (exclusivo), y puede cruzar la medianoche. De día las alertas van solo al
+/// teclado y de noche al foco (y al teclado).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AlertDefaults {
     pub color: String,
     pub temp: u16,
     pub dimming: u8,
+    /// Hora (0..23) en la que empieza la ventana nocturna.
+    pub night_start: u8,
+    /// Hora (0..23) en la que termina la ventana nocturna.
+    pub night_end: u8,
+    /// De día: titilar el teclado.
+    pub day_keyboard: bool,
+    /// De día: pulsar el foco.
+    pub day_lights: bool,
+    /// De noche: titilar el teclado.
+    pub night_keyboard: bool,
+    /// De noche: pulsar el foco.
+    pub night_lights: bool,
+}
+
+impl AlertDefaults {
+    /// Corrige horas fuera de 0..23 usando los valores por defecto y avisa.
+    /// Devuelve `true` si hubo que corregir algo.
+    pub fn validate_schedule(&mut self) -> bool {
+        let defaults = Self::default();
+        let mut changed = false;
+        if self.night_start > 23 {
+            eprintln!(
+                "openwiz: config.toml: alert.night_start={} fuera de 0..23; uso {}",
+                self.night_start, defaults.night_start
+            );
+            self.night_start = defaults.night_start;
+            changed = true;
+        }
+        if self.night_end > 23 {
+            eprintln!(
+                "openwiz: config.toml: alert.night_end={} fuera de 0..23; uso {}",
+                self.night_end, defaults.night_end
+            );
+            self.night_end = defaults.night_end;
+            changed = true;
+        }
+        changed
+    }
 }
 
 impl Default for AlertDefaults {
@@ -211,6 +254,12 @@ impl Default for AlertDefaults {
             color: "#ff0000".to_string(),
             temp: 3000,
             dimming: 100,
+            night_start: 21,
+            night_end: 4,
+            day_keyboard: true,
+            day_lights: false,
+            night_keyboard: true,
+            night_lights: true,
         }
     }
 }
@@ -299,7 +348,7 @@ impl Store {
     }
 
     pub fn load_from(paths: Paths) -> Result<Self> {
-        let config = match read_optional(&paths.config_file())? {
+        let mut config = match read_optional(&paths.config_file())? {
             Some(bytes) => {
                 let text = String::from_utf8(bytes).context("config.toml no es UTF-8 válido")?;
                 let mut config: Config =
@@ -322,6 +371,7 @@ impl Store {
             }
             None => Config::default(),
         };
+        config.settings.alert.validate_schedule();
 
         let mut original_lights = None;
         let mut file_mtime = None;
@@ -1239,6 +1289,42 @@ mod tests {
             config["schema_version"].as_integer(),
             Some(i64::from(CURRENT_SCHEMA_VERSION))
         );
+        cleanup(&paths);
+    }
+
+    #[test]
+    fn invalid_alert_schedule_falls_back_to_defaults() {
+        let paths = temp_paths();
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(
+            paths.config_file(),
+            "[settings.alert]\nnight_start = 24\nnight_end = 200\n",
+        )
+        .unwrap();
+
+        let store = Store::load_from(paths.clone()).unwrap();
+        let alert = &store.config.settings.alert;
+        assert_eq!(alert.night_start, 21);
+        assert_eq!(alert.night_end, 4);
+        assert!(alert.day_keyboard);
+        assert!(!alert.day_lights);
+        assert!(alert.night_keyboard);
+        assert!(alert.night_lights);
+        cleanup(&paths);
+    }
+
+    #[test]
+    fn missing_alert_schedule_uses_defaults() {
+        let paths = temp_paths();
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(paths.config_file(), "[settings]\ntarget = \"all\"\n").unwrap();
+
+        let store = Store::load_from(paths.clone()).unwrap();
+        let alert = &store.config.settings.alert;
+        assert_eq!(alert.night_start, 21);
+        assert_eq!(alert.night_end, 4);
+        assert!(alert.night_keyboard);
+        assert!(alert.night_lights);
         cleanup(&paths);
     }
 

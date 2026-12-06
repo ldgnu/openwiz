@@ -1355,21 +1355,23 @@ fn temp_timeout_sends_exactly_one_set_pilot() {
 }
 
 fn spawn_alert_server() -> (StopServer, Arc<Mutex<Vec<Value>>>) {
+    spawn_alert_server_with(json!({
+        "mac":"a8bb50fa61f0","state":true,"dimming":40,"r":1,"g":2,"b":3,"rssi":-50
+    }))
+}
+
+fn spawn_alert_server_with(pilot: Value) -> (StopServer, Arc<Mutex<Vec<Value>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_server = Arc::clone(&seen);
     let server = StopServer::spawn_on(("127.0.0.1", 38899), move |request| {
         seen_server.lock().unwrap().push(request.clone());
         match request["method"].as_str() {
-            Some("getPilot") => Some(
-                json!({
-                    "method":"getPilot","env":"pro",
-                    "result":{"mac":"a8bb50fa61f0","state":true,"dimming":40,"r":1,"g":2,"b":3,"rssi":-50}
-                })
-                .to_string(),
-            ),
-            Some("setPilot") => Some(
-                json!({"method":"setPilot","env":"pro","result":{"success":true}}).to_string(),
-            ),
+            Some("getPilot") => {
+                Some(json!({"method":"getPilot","env":"pro","result": pilot}).to_string())
+            }
+            Some("setPilot") => {
+                Some(json!({"method":"setPilot","env":"pro","result":{"success":true}}).to_string())
+            }
             _ => None,
         }
     });
@@ -1396,6 +1398,7 @@ fn cli_alert_restores_and_quiet_has_no_stdout() {
         ])
         .env("XDG_CONFIG_HOME", &root)
         .env("XDG_CACHE_HOME", &root)
+        .env("OPENWIZ_FAKE_HOUR", "22")
         .output()
         .unwrap();
 
@@ -1422,6 +1425,187 @@ fn cli_alert_restores_and_quiet_has_no_stdout() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+fn fake_openaula(root: &std::path::Path) -> std::path::PathBuf {
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("openaula");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho invoked > '{}'\n",
+            root.join("openaula-called").display()
+        ),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    use std::os::unix::fs::PermissionsExt;
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    bin
+}
+
+#[test]
+fn alert_day_flashes_keyboard_only() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    let bin = fake_openaula(&root);
+    let (server, seen) = spawn_alert_server();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args([
+            "alert",
+            "--level",
+            "critical",
+            "--duration-ms",
+            "100",
+            "--quiet",
+        ])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .env("PATH", &path)
+        .env("OPENWIZ_FAKE_HOUR", "12")
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.finish();
+    let requests = seen.lock().unwrap().clone();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request["method"].as_str() != Some("setPilot")),
+        "de día no debe tocar la luz: {requests:?}"
+    );
+    assert!(
+        root.join("openaula-called").exists(),
+        "de día debe invocar openaula"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn alert_night_pulses_light() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    let (server, seen) = spawn_alert_server();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args([
+            "alert",
+            "--level",
+            "critical",
+            "--duration-ms",
+            "200",
+            "--no-keyboard",
+            "--quiet",
+        ])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .env("OPENWIZ_FAKE_HOUR", "22")
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.finish();
+    let requests = seen.lock().unwrap().clone();
+    let sets: Vec<_> = requests
+        .iter()
+        .filter(|request| request["method"].as_str() == Some("setPilot"))
+        .map(|request| request["params"].clone())
+        .collect();
+    assert!(sets.len() >= 2, "pulsos + restore: {sets:?}");
+    let restore = sets.last().unwrap();
+    assert_eq!(restore["state"].as_bool(), Some(true));
+    assert_eq!(restore["r"].as_u64(), Some(1));
+    assert_eq!(restore["g"].as_u64(), Some(2));
+    assert_eq!(restore["b"].as_u64(), Some(3));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn alert_night_keeps_off_light_off() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    let (server, seen) = spawn_alert_server_with(json!({
+        "mac":"a8bb50fa61f0","state":false,"dimming":100,"sceneId":11,"rssi":-50
+    }));
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args([
+            "alert",
+            "--level",
+            "info",
+            "--duration-ms",
+            "100",
+            "--no-keyboard",
+            "--quiet",
+        ])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .env("OPENWIZ_FAKE_HOUR", "22")
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.finish();
+    let requests = seen.lock().unwrap().clone();
+    let sets: Vec<_> = requests
+        .iter()
+        .filter(|request| request["method"].as_str() == Some("setPilot"))
+        .map(|request| request["params"].clone())
+        .collect();
+    assert!(sets.len() >= 2, "pulsos + restore: {sets:?}");
+    let restore = sets.last().unwrap();
+    assert_eq!(restore["state"].as_bool(), Some(false));
+    assert!(restore.get("sceneId").is_none(), "{restore:?}");
+    assert!(restore.get("temp").is_none(), "{restore:?}");
+    assert!(restore.get("r").is_none(), "{restore:?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn alert_day_without_openaula_exits_6() {
+    let root = key_fixture();
+    let empty = root.join("empty-bin");
+    std::fs::create_dir_all(&empty).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["alert", "--level", "critical", "--duration-ms", "100"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .env("PATH", &empty)
+        .env("OPENWIZ_FAKE_HOUR", "12")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(6));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("openaula"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn cli_key_flash_single_pulse_and_restore() {
     let _port = KEY_PORT_LOCK
@@ -1434,6 +1618,7 @@ fn cli_key_flash_single_pulse_and_restore() {
         .args(["key", "flash"])
         .env("XDG_CONFIG_HOME", &root)
         .env("XDG_CACHE_HOME", &root)
+        .env("OPENWIZ_FAKE_HOUR", "22")
         .output()
         .unwrap();
 
@@ -1519,6 +1704,7 @@ fn watch_uses_fake_dbus_monitor() {
         .env("XDG_CONFIG_HOME", &root)
         .env("XDG_CACHE_HOME", &root)
         .env("PATH", &path)
+        .env("OPENWIZ_FAKE_HOUR", "22")
         .output()
         .unwrap();
 

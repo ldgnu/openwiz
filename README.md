@@ -126,11 +126,21 @@ openwiz alert --level info --no-keyboard
 ```
 
 Niveles: `critical`, `warning` e `info`. Se puede fijar `--color`, `--pattern`,
-`--duration-ms` y `--no-keyboard`. Por defecto también titila el teclado con
-`openaula flash`; con `--no-keyboard` se omite.
+`--duration-ms`, `--no-keyboard` y `--force-lights`. Por defecto también titila
+el teclado con `openaula flash`; con `--no-keyboard` se omite.
+
+El horario decide los canales: de día (04:00–21:00) la alerta va **solo al
+teclado**, y de noche (21:00–04:00) al foco **y** al teclado. Si el foco estaba
+apagado, se enciende para alertar y vuelve a apagado. `--force-lights` fuerza el
+pulso de luz fuera de la ventana nocturna (útil para probar de día). Se puede
+cambiar la ventana en `config.toml` (ver abajo).
 
 `watch` escucha D-Bus, filtra urgencia 2, aplica debounce de 150 ms y dispara la
-alerta correspondiente. Acepta `--once`, `--no-keyboard`, `--light` y `--quiet`.
+alerta correspondiente respetando el mismo horario. Acepta `--once`,
+`--no-keyboard`, `--light` y `--quiet`.
+
+`key flash` (por ejemplo `Super+Alt+f`) también respeta el horario: de día solo
+titila el teclado; de noche titila teclado y foco.
 
 ## Sync con teclado
 
@@ -152,6 +162,25 @@ La ruta del estado se puede cambiar con `OPENWIZ_OPENAULA_STATE`.
 - `~/.config/openwiz/config.toml`: opciones generales.
 - `~/.config/openwiz/lights.json`: inventario de luces, con `schema_version: 1`.
 - Los cambios dejan copias `.bak` y `.bak.<unix>` antes de reescribir.
+
+`config.toml` acepta el horario de alertas en `[settings.alert]`; los campos
+faltantes usan estos valores:
+
+```toml
+[settings.alert]
+color = "#ff0000"
+temp = 3000
+dimming = 100
+night_start = 21   # 0..23, inclusive
+night_end = 4      # 0..23, exclusivo; puede cruzar la medianoche
+day_keyboard = true
+day_lights = false
+night_keyboard = true
+night_lights = true
+```
+
+Si `night_start` o `night_end` quedan fuera de 0..23, se usan los valores por
+defecto y se avisa por `stderr`.
 
 ## Exit codes
 

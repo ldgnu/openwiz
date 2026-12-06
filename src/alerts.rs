@@ -2,7 +2,80 @@
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, thread, time::Duration};
 
-use crate::proto::{Pilot, SetPilotParams, UdpClient};
+use crate::{
+    proto::{Pilot, SetPilotParams, UdpClient},
+    store::AlertDefaults,
+};
+
+/// Canales que debe usar una alerta según el horario configurado.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Channels {
+    pub keyboard: bool,
+    pub lights: bool,
+}
+
+impl Channels {
+    pub fn any(self) -> bool {
+        self.keyboard || self.lights
+    }
+}
+
+/// `true` si `hour` cae dentro de la ventana nocturna `[start, end)`.
+///
+/// Si `start > end` la ventana cruza la medianoche; si `start == end` no hay
+/// ventana nocturna.
+pub fn is_night(hour: u8, start: u8, end: u8) -> bool {
+    if start == end {
+        return false;
+    }
+    if start < end {
+        hour >= start && hour < end
+    } else {
+        hour >= start || hour < end
+    }
+}
+
+/// Canales de alerta para una hora concreta.
+pub fn channels_for_hour(hour: u8, cfg: &AlertDefaults) -> Channels {
+    if is_night(hour, cfg.night_start, cfg.night_end) {
+        Channels {
+            keyboard: cfg.night_keyboard,
+            lights: cfg.night_lights,
+        }
+    } else {
+        Channels {
+            keyboard: cfg.day_keyboard,
+            lights: cfg.day_lights,
+        }
+    }
+}
+
+/// Hora local actual (0..23), respetando `TZ`.
+///
+/// `OPENWIZ_FAKE_HOUR` permite forzar una hora en tests e instalaciones de
+/// prueba; un valor inválido se ignora.
+pub fn current_hour() -> u8 {
+    if let Some(hour) = std::env::var("OPENWIZ_FAKE_HOUR")
+        .ok()
+        .and_then(|value| value.trim().parse::<u8>().ok())
+        .filter(|hour| *hour <= 23)
+    {
+        return hour;
+    }
+    local_hour().unwrap_or(0)
+}
+
+fn local_hour() -> Option<u8> {
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    if now == -1 {
+        return None;
+    }
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+        return None;
+    }
+    u8::try_from(tm.tm_hour).ok().filter(|hour| *hour <= 23)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -345,6 +418,94 @@ mod tests {
             .into_iter()
             .map(|step| step.duration.as_millis() as u64)
             .collect()
+    }
+
+    fn default_channels(hour: u8) -> Channels {
+        channels_for_hour(hour, &AlertDefaults::default())
+    }
+
+    #[test]
+    fn night_hours_use_night_channels() {
+        for hour in [21, 23, 0, 3] {
+            let channels = default_channels(hour);
+            assert!(channels.keyboard, "hora {hour}: teclado de noche");
+            assert!(channels.lights, "hora {hour}: foco de noche");
+            assert!(channels.any());
+        }
+    }
+
+    #[test]
+    fn day_hours_use_keyboard_only_by_default() {
+        for hour in [4, 12, 20] {
+            let channels = default_channels(hour);
+            assert!(channels.keyboard, "hora {hour}: teclado de día");
+            assert!(!channels.lights, "hora {hour}: sin foco de día");
+        }
+    }
+
+    #[test]
+    fn night_window_crosses_midnight() {
+        let cfg = AlertDefaults {
+            night_start: 22,
+            night_end: 6,
+            ..AlertDefaults::default()
+        };
+        for hour in [22, 23, 0, 5] {
+            let channels = channels_for_hour(hour, &cfg);
+            assert!(channels.lights, "hora {hour} debe ser noche");
+        }
+        for hour in [6, 21] {
+            let channels = channels_for_hour(hour, &cfg);
+            assert!(!channels.lights, "hora {hour} debe ser día");
+        }
+    }
+
+    #[test]
+    fn night_window_within_a_day() {
+        let cfg = AlertDefaults {
+            night_start: 1,
+            night_end: 5,
+            ..AlertDefaults::default()
+        };
+        assert!(channels_for_hour(1, &cfg).lights);
+        assert!(channels_for_hour(4, &cfg).lights);
+        assert!(!channels_for_hour(5, &cfg).lights);
+        assert!(!channels_for_hour(0, &cfg).lights);
+    }
+
+    #[test]
+    fn equal_start_and_end_means_no_night() {
+        let cfg = AlertDefaults {
+            night_start: 0,
+            night_end: 0,
+            ..AlertDefaults::default()
+        };
+        for hour in [0, 5, 12, 23] {
+            let channels = channels_for_hour(hour, &cfg);
+            assert!(!channels.lights, "hora {hour}: no hay noche con start==end");
+            assert!(channels.keyboard);
+        }
+    }
+
+    #[test]
+    fn fake_hour_override_is_parsed_and_invalid_is_ignored() {
+        let previous = std::env::var_os("OPENWIZ_FAKE_HOUR");
+        unsafe {
+            std::env::set_var("OPENWIZ_FAKE_HOUR", "7");
+        }
+        assert_eq!(current_hour(), 7);
+        unsafe {
+            std::env::set_var("OPENWIZ_FAKE_HOUR", "99");
+        }
+        assert!(current_hour() <= 23);
+        unsafe {
+            std::env::set_var("OPENWIZ_FAKE_HOUR", "noche");
+        }
+        assert!(current_hour() <= 23);
+        match previous {
+            Some(value) => unsafe { std::env::set_var("OPENWIZ_FAKE_HOUR", value) },
+            None => unsafe { std::env::remove_var("OPENWIZ_FAKE_HOUR") },
+        }
     }
 
     #[test]

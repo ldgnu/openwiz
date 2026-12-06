@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::{
-    alerts::{self, AlertOutcome, AlertSpec, Level, Pattern, UdpAlertIo},
+    alerts::{self, AlertOutcome, AlertSpec, Channels, Level, Pattern, UdpAlertIo},
     coded,
     dbus::{self, Notification},
     discovery::{self, DiscoverOptions, DiscoveredLight},
@@ -147,6 +147,9 @@ pub enum Command {
         pattern: Option<String>,
         #[arg(long)]
         no_keyboard: bool,
+        /// Fuerza el pulso de luz aunque el horario indique solo teclado.
+        #[arg(long)]
+        force_lights: bool,
     },
     /// Vigila notificaciones de escritorio críticas.
     Watch {
@@ -362,6 +365,7 @@ pub fn run(cli: Cli) -> Result<()> {
             color,
             pattern,
             no_keyboard,
+            force_lights,
         } => command_alert(
             &level,
             light.as_deref(),
@@ -369,6 +373,7 @@ pub fn run(cli: Cli) -> Result<()> {
             color.as_deref(),
             pattern.as_deref(),
             no_keyboard,
+            force_lights,
             quiet,
         ),
         Command::Watch {
@@ -863,6 +868,67 @@ fn alert_lights(store: &Store, indices: &[usize]) -> Vec<(String, String)> {
         .collect()
 }
 
+fn alert_channels(store: &Store, no_keyboard: bool, force_lights: bool) -> Channels {
+    let mut channels =
+        alerts::channels_for_hour(alerts::current_hour(), &store.config.settings.alert);
+    if no_keyboard {
+        channels.keyboard = false;
+    }
+    if force_lights {
+        channels.lights = true;
+    }
+    channels
+}
+
+/// Ejecuta una alerta sobre los canales indicados. Si `channels.lights` es
+/// `false` no se toca ninguna luz.
+fn execute_alert(
+    spec: &AlertSpec,
+    lights: &[(String, String)],
+    io: &dyn alerts::AlertIo,
+    channels: Channels,
+    quiet: bool,
+) -> (AlertOutcome, Channels) {
+    let keyboard_rx = if channels.keyboard && keyboard::available() {
+        let rgb = spec.color();
+        let flash_duration = spec
+            .duration
+            .unwrap_or(Duration::from_millis(300))
+            .min(Duration::from_secs(60));
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(keyboard::flash(rgb, flash_duration));
+        });
+        Some(receiver)
+    } else {
+        None
+    };
+
+    let mut outcome = if channels.lights {
+        alerts::run(spec, lights, io)
+    } else {
+        AlertOutcome::default()
+    };
+
+    if let Some(receiver) = keyboard_rx {
+        match receiver.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(())) => outcome.keyboard = true,
+            Ok(Err(error)) => {
+                if !quiet {
+                    eprintln!("openwiz: teclado: {error}");
+                }
+            }
+            Err(_) => {
+                if !quiet {
+                    eprintln!("openwiz: teclado: timeout");
+                }
+            }
+        }
+    }
+    (outcome, channels)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn command_alert(
     level: &str,
     reference: Option<&str>,
@@ -870,6 +936,7 @@ fn command_alert(
     color: Option<&str>,
     pattern: Option<&str>,
     no_keyboard: bool,
+    force_lights: bool,
     quiet: bool,
 ) -> Result<()> {
     let level = Level::parse(level)
@@ -887,8 +954,24 @@ fn command_alert(
     };
     let duration = duration_ms.map(Duration::from_millis);
     let mut store = Store::load()?;
-    require_lights(&store)?;
-    let indices = selected_indices(&mut store, reference)?;
+    let channels = alert_channels(&store, no_keyboard, force_lights);
+
+    if !channels.any() {
+        return Err(coded(4, "el horario no habilita ningún canal de alerta"));
+    }
+    if !channels.lights && !keyboard::available() {
+        return Err(coded(
+            6,
+            "fuera de la ventana nocturna la alerta va solo al teclado, pero openaula no está disponible; instalá openaula o usá --force-lights",
+        ));
+    }
+
+    let indices = if channels.lights {
+        require_lights(&store)?;
+        selected_indices(&mut store, reference)?
+    } else {
+        Vec::new()
+    };
     let lights = alert_lights(&store, &indices);
     let addrs = alert_addrs(&store, &indices);
     let io = UdpAlertIo::new(addrs, Duration::from_millis(700), 1);
@@ -897,40 +980,10 @@ fn command_alert(
         pattern,
         color,
         duration,
-        keyboard: !no_keyboard,
+        keyboard: channels.keyboard,
     };
 
-    let keyboard_rx = if spec.keyboard && keyboard::available() {
-        let rgb = spec.color();
-        let flash_duration = spec
-            .duration
-            .unwrap_or(Duration::from_millis(300))
-            .min(Duration::from_secs(60));
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = sender.send(keyboard::flash(rgb, flash_duration));
-        });
-        Some(receiver)
-    } else {
-        None
-    };
-
-    let mut outcome = alerts::run(&spec, &lights, &io);
-    if let Some(receiver) = keyboard_rx {
-        match receiver.recv_timeout(Duration::from_secs(2)) {
-            Ok(Ok(())) => outcome.keyboard = true,
-            Ok(Err(error)) => {
-                if !quiet {
-                    eprintln!("openwiz: teclado: {error}");
-                }
-            }
-            Err(_) => {
-                if !quiet {
-                    eprintln!("openwiz: teclado: timeout");
-                }
-            }
-        }
-    }
+    let (outcome, _) = execute_alert(&spec, &lights, &io, channels, quiet);
 
     if !quiet {
         for mac in &outcome.pulsed {
@@ -956,25 +1009,29 @@ fn command_alert(
     if outcome.keyboard {
         return Ok(());
     }
-    Err(coded(4, "ninguna luz respondió a la alerta"))
+    if channels.lights {
+        return Err(coded(4, "ninguna luz respondió a la alerta"));
+    }
+    Err(coded(4, "ningún canal de alerta actuó"))
 }
 
 fn command_key_flash(store: &Store, indices: &[usize]) -> Result<()> {
     let color = parse_color(&store.config.settings.alert.color).unwrap_or((255, 255, 255));
+    let channels = alert_channels(store, false, false);
     let spec = AlertSpec {
         level: Level::Info,
         pattern: Some(Pattern::Pulse),
         color: Some(color),
         duration: Some(Duration::from_millis(300)),
-        keyboard: false,
+        keyboard: channels.keyboard,
     };
     let lights = alert_lights(store, indices);
     let io = UdpAlertIo::new(alert_addrs(store, indices), Duration::from_millis(700), 1);
-    let outcome = alerts::run(&spec, &lights, &io);
-    if outcome.pulsed.is_empty() {
-        return Err(coded(4, "ninguna luz respondió al flash"));
+    let (outcome, _) = execute_alert(&spec, &lights, &io, channels, false);
+    if outcome.keyboard || !outcome.pulsed.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    Err(coded(4, "ningún canal respondió al flash"))
 }
 
 static WATCH_STOP: AtomicBool = AtomicBool::new(false);
@@ -1011,14 +1068,19 @@ fn run_watch_alert(
             };
         }
     };
-    let indices = match selected_indices(&mut store, reference) {
-        Ok(indices) => indices,
-        Err(error) => {
-            return AlertOutcome {
-                skipped: vec![(String::new(), error.to_string())],
-                ..Default::default()
-            };
+    let channels = alert_channels(&store, no_keyboard, false);
+    let indices = if channels.lights {
+        match selected_indices(&mut store, reference) {
+            Ok(indices) => indices,
+            Err(error) => {
+                return AlertOutcome {
+                    skipped: vec![(String::new(), error.to_string())],
+                    ..Default::default()
+                };
+            }
         }
+    } else {
+        Vec::new()
     };
     let lights = alert_lights(&store, &indices);
     let io = UdpAlertIo::new(alert_addrs(&store, &indices), Duration::from_millis(700), 1);
@@ -1027,24 +1089,9 @@ fn run_watch_alert(
         pattern: None,
         color: None,
         duration: None,
-        keyboard: !no_keyboard,
+        keyboard: channels.keyboard,
     };
-    let keyboard_rx = if spec.keyboard && keyboard::available() {
-        let rgb = spec.color();
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = sender.send(keyboard::flash(rgb, Duration::from_millis(300)));
-        });
-        Some(receiver)
-    } else {
-        None
-    };
-    let mut outcome = alerts::run(&spec, &lights, &io);
-    if let Some(receiver) = keyboard_rx
-        && let Ok(Ok(())) = receiver.recv_timeout(Duration::from_secs(2))
-    {
-        outcome.keyboard = true;
-    }
+    let (outcome, _) = execute_alert(&spec, &lights, &io, channels, false);
     outcome
 }
 
