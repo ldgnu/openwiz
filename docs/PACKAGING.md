@@ -3,6 +3,14 @@
 Este documento cubre el instalador universal, el ebuild de Gentoo y el flujo
 de releases. Nada de esto instala servicios ni requiere systemd.
 
+> **Estado (2026-12-06):** el tag `v0.1.0` está publicado y el release de GitHub
+> incluye `openwiz_linux_x86_64.tar.gz`, `openwiz_linux_aarch64.tar.gz`,
+> `openwiz_0.1.0-1_amd64.deb` y `SHA256SUMS`. `install.sh` ya fue probado contra
+> el release real: descargó, verificó el checksum, instaló en un prefijo temporal
+> y `openwiz --version` devolvió `0.1.0`. Siguen pendientes el `Manifest` de
+> Gentoo, el `.SRCINFO` de Arch y reemplazar los `SKIP` de los PKGBUILD por los
+> hashes reales antes de publicar en AUR o en el overlay.
+
 ## Instalador universal (`install.sh`)
 
 ```sh
@@ -150,13 +158,10 @@ emerge --ask =app-misc/openwiz-0.1.0
 
 ### Manifest
 
-El `Manifest` **no se versiona todavía** porque el tag `v0.1.0` aún no existe:
-GitHub devuelve una página HTML con estado 200 para
-`archive/refs/tags/v0.1.0.tar.gz`, y `ebuild manifest` la descargaría como si
-fuera el tarball. No commitees un Manifest generado en esas condiciones.
-
-Cuando el tag exista, verificá que el archivo sea realmente un gzip y generá el
-Manifest:
+El `Manifest` **todavía no se versiona**: falta generarlo ahora que el tag
+`v0.1.0` existe. Antes de commitearlo, verificá que el archivo descargado sea
+realmente un gzip (antes, con el tag inexistente, GitHub devolvía una página HTML
+con estado 200 y `ebuild manifest` la habría tomado como tarball):
 
 ```sh
 curl -fL -o /tmp/openwiz-0.1.0.tar.gz \
@@ -237,14 +242,17 @@ makepkg -si                              # pide confirmación para instalar
 makepkg --printsrcinfo > .SRCINFO        # o: scripts/gen-srcinfo.sh
 ```
 
-El `PKGBUILD` usa `sha256sums=('SKIP')` a propósito hasta que exista el tag.
-Al crear `v0.1.0`, reemplazá `SKIP` por el hash real:
+El `PKGBUILD` todavía usa `sha256sums=('SKIP')`. Como el tag `v0.1.0` ya está
+publicado, el hash del tarball se puede calcular ahora y hay que reemplazar
+`SKIP` antes de publicar:
 
 ```sh
 curl -fL -o /tmp/openwiz-0.1.0.tar.gz \
   https://github.com/ldgnu/openwiz/archive/refs/tags/v0.1.0.tar.gz
 sha256sum /tmp/openwiz-0.1.0.tar.gz
 ```
+
+Copiá ese valor a `sha256sums=('<hash>')` en `packaging/arch/PKGBUILD`.
 
 `build()` exporta un `CARGO_HOME` dentro de `$srcdir` para no ensuciar el HOME
 del usuario, y compila con `cargo build --release --locked`.
@@ -253,9 +261,18 @@ del usuario, y compila con `cargo build --release --locked`.
 
 `openwiz-bin/PKGBUILD` descarga `openwiz_linux_x86_64.tar.gz` o
 `openwiz_linux_aarch64.tar.gz` del release, según `$CARCH`. Sus
-`sha256sums_x86_64` / `sha256sums_aarch64` también son `SKIP` hasta que el
-release exista; reemplazalos con los mismos valores que publica `SHA256SUMS`.
-Declara `provides=(openwiz)` y `conflicts=(openwiz)`.
+`sha256sums_x86_64` / `sha256sums_aarch64` también son `SKIP`: los tarballs ya
+están publicados, así que el hash se puede calcular ahora y hay que reemplazar
+los `SKIP` antes de publicar en el AUR.
+
+```sh
+gh release download v0.1.0 -p 'openwiz_linux_*.tar.gz' -p SHA256SUMS
+sha256sum openwiz_linux_*.tar.gz          # mismos valores que SHA256SUMS
+```
+
+Poné el hash de `openwiz_linux_x86_64.tar.gz` en `sha256sums_x86_64` y el de
+`openwiz_linux_aarch64.tar.gz` en `sha256sums_aarch64`. Declara
+`provides=(openwiz)` y `conflicts=(openwiz)`.
 
 Para publicar en el AUR:
 
@@ -364,8 +381,11 @@ Procedimiento para el primer release (y los siguientes):
    git push origin v0.1.0
    ```
 
-3. Cuando el release esté publicado, calculá los hashes y reemplazá los `SKIP`:
-   - `packaging/arch/PKGBUILD`: SHA-256 del tarball del tag.
+3. El release está publicado: calculá los hashes reales (desde `SHA256SUMS` o
+   con `sha256sum openwiz_linux_*.tar.gz` sobre los assets descargados) y
+   reemplazá los `SKIP`:
+   - `packaging/arch/PKGBUILD`: SHA-256 del tarball del tag
+     (`archive/refs/tags/v0.1.0.tar.gz`).
    - `packaging/arch/openwiz-bin/PKGBUILD`: SHA-256 de cada tarball del
      release (mismos valores que `SHA256SUMS`).
 4. Regenerá el `Manifest` de Gentoo (ver [Manifest](#manifest)) y el

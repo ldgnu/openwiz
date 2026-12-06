@@ -7,15 +7,23 @@ interactivo y un CLI para scripting y atajos de teclado.
 
 Versión 0.1.0 (MIT). El core está aprobado por review, la TUI y las alertas
 están completas, y el bloque de Sway está instalado y validado en la máquina de
-desarrollo. La suite suma 172 tests. El packaging y la instalación automática de
-Sway siguen en progreso; el watcher y el sync en segundo plano están comentados
-por ahora.
+desarrollo. La suite suma 174 tests. Hay un release `v0.1.0` con binarios
+x86_64/aarch64 y `.deb`; AUR y el overlay de Gentoo todavía no están publicados.
 
 Todavía no existen `status`, `serve` (HTTP), `wal`, el subcomando `config`, ni
-`lights hide/unhide` desde el CLI. Tampoco hay paquetes publicados para Arch,
-Debian o Gentoo.
+`lights hide/unhide` desde el CLI. El release incluye binarios y `.deb`; la
+publicación en AUR y en el overlay de Gentoo queda pendiente.
 
 ## Instalación provisoria
+
+Desde el release, un one-liner:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ldgnu/openwiz/main/install.sh | sh
+```
+
+Descarga el release, verifica `SHA256SUMS` y, si no hay release, compila desde
+el checkout.
 
 Desde el checkout, con Rust 1.88 o superior:
 
@@ -179,6 +187,7 @@ make lint       # fmt --check + clippy -D warnings
 make watch      # scripts/dev-rebuild.sh
 make install-user
 make sway       # scripts/install-sway.sh
+scripts/install-sway.sh --with-bg   # activa watcher/sync en Sway
 ```
 
 ## Licencia
