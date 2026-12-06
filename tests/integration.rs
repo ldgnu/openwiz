@@ -5,7 +5,7 @@ use std::{
     process::Command,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -64,6 +64,54 @@ impl FakeServer {
     }
 
     fn finish(self) -> usize {
+        self.handle.join().unwrap();
+        self.requests.load(Ordering::SeqCst)
+    }
+}
+
+/// Servidor que responde hasta que el test lo detiene; útil para discovery,
+/// que reenvía broadcasts periódicamente y no tiene un conteo fijo.
+struct StopServer {
+    requests: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: thread::JoinHandle<()>,
+}
+
+impl StopServer {
+    fn spawn_on<A: ToSocketAddrs>(
+        bind: A,
+        responder: impl Fn(&Value) -> Option<String> + Send + 'static,
+    ) -> Self {
+        let socket = UdpSocket::bind(bind).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let counter = Arc::clone(&requests);
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let mut buffer = [0_u8; 8192];
+            while !stop_flag.load(Ordering::SeqCst) {
+                let Ok((size, peer)) = socket.recv_from(&mut buffer) else {
+                    continue;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let request: Value = serde_json::from_slice(&buffer[..size]).unwrap_or(Value::Null);
+                if let Some(response) = responder(&request) {
+                    let _ = socket.send_to(response.as_bytes(), peer);
+                }
+            }
+        });
+        Self {
+            requests,
+            stop,
+            handle,
+        }
+    }
+
+    fn finish(self) -> usize {
+        self.stop.store(true, Ordering::SeqCst);
         self.handle.join().unwrap();
         self.requests.load(Ordering::SeqCst)
     }
@@ -174,12 +222,17 @@ fn first_run_without_config_guides_to_discover() {
         .output()
         .unwrap();
     assert!(json_output.status.success());
-    assert_eq!(String::from_utf8_lossy(&json_output.stdout).trim(), "[]");
+    let value: Value =
+        serde_json::from_slice(&json_output.stdout).expect("list --json debe ser JSON");
+    assert_eq!(value["schema_version"], Value::from(1));
+    assert_eq!(value["target"]["mode"], Value::from("all"));
+    assert_eq!(value["lights"].as_array().unwrap().len(), 0);
+    assert_eq!(value["errors"].as_array().unwrap().len(), 0);
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
-fn unknown_key_action_exits_4_without_config() {
+fn unknown_key_action_exits_2_without_config() {
     let root = temp_root();
     let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
         .args(["key", "volume+"])
@@ -187,8 +240,8 @@ fn unknown_key_action_exits_4_without_config() {
         .env("XDG_CACHE_HOME", &root)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(4));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("no implementada"));
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no válida"));
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -198,7 +251,7 @@ fn key_fixture() -> std::path::PathBuf {
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
         config_dir.join("lights.json"),
-        br#"{"version":1,"lights":[{"id":"prueba","name":"Prueba","mac":"a8bb50fa61f0","last_ip":"127.0.0.1","capabilities":{"rgb":true,"cct_range":[2200,6500],"dimmable":true},"order":1}]}"#,
+        br#"{"schema_version":1,"lights":[{"id":"prueba","name":"Prueba","mac":"a8bb50fa61f0","last_ip":"127.0.0.1","capabilities":{"rgb":true,"cct_range":[2200,6500],"dimmable":true},"order":1}]}"#,
     )
     .unwrap();
     root
@@ -363,5 +416,748 @@ fn key_on_and_off_send_state_without_reading() {
     assert_eq!(params.len(), 2);
     assert_eq!(params[0].get("state").and_then(Value::as_bool), Some(true));
     assert_eq!(params[1].get("state").and_then(Value::as_bool), Some(false));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn key_toggle_timeout_sends_exactly_one_set_pilot() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    let set_params = Arc::new(Mutex::new(Vec::new()));
+    let set_params_server = Arc::clone(&set_params);
+    let server = FakeServer::spawn_on(("127.0.0.1", 38899), 3, move |request, index| {
+        if index == 1 {
+            set_params_server
+                .lock()
+                .unwrap()
+                .push(request.get("params").cloned().unwrap_or(Value::Null));
+            return None;
+        }
+        Some(
+            json!({
+                "method": "getPilot",
+                "env": "pro",
+                "result": {
+                    "mac": "a8bb50fa61f0",
+                    "rssi": -50,
+                    "state": true,
+                    "dimming": 40,
+                    "sceneId": 0
+                }
+            })
+            .to_string(),
+        )
+    });
+
+    let started = Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["key", "toggle"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(server.finish(), 3);
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(set_params.lock().unwrap().len(), 1);
+    assert_eq!(
+        set_params.lock().unwrap()[0]
+            .get("state")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Estado observado"),
+        "stderr inesperado: {stderr}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "toggle tardó {elapsed:?}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn key_dim_plus_on_off_light_uses_default_dimming() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    let set_params = Arc::new(Mutex::new(Vec::new()));
+    let set_params_server = Arc::clone(&set_params);
+    let server = FakeServer::spawn_on(("127.0.0.1", 38899), 2, move |request, index| {
+        if index == 1 {
+            set_params_server
+                .lock()
+                .unwrap()
+                .push(request.get("params").cloned().unwrap_or(Value::Null));
+            return Some(
+                json!({
+                    "method": "setPilot",
+                    "env": "pro",
+                    "result": {"success": true}
+                })
+                .to_string(),
+            );
+        }
+        Some(
+            json!({
+                "method": "getPilot",
+                "env": "pro",
+                "result": {
+                    "mac": "a8bb50fa61f0",
+                    "rssi": -50,
+                    "state": false,
+                    "dimming": 40,
+                    "sceneId": 0
+                }
+            })
+            .to_string(),
+        )
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["key", "dim+"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+
+    assert_eq!(server.finish(), 2);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let params = set_params.lock().unwrap().clone();
+    assert_eq!(params.len(), 1);
+    assert_eq!(params[0].get("state").and_then(Value::as_bool), Some(true));
+    assert_eq!(params[0].get("dimming").and_then(Value::as_u64), Some(70));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn key_dim_minus_on_off_light_is_noop() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    let set_params = Arc::new(Mutex::new(Vec::new()));
+    let set_params_server = Arc::clone(&set_params);
+    let server = FakeServer::spawn_on(("127.0.0.1", 38899), 1, move |request, _index| {
+        if request.get("method").and_then(Value::as_str) == Some("setPilot") {
+            set_params_server
+                .lock()
+                .unwrap()
+                .push(request.get("params").cloned().unwrap_or(Value::Null));
+        }
+        Some(
+            json!({
+                "method": "getPilot",
+                "env": "pro",
+                "result": {
+                    "mac": "a8bb50fa61f0",
+                    "rssi": -50,
+                    "state": false,
+                    "dimming": 40,
+                    "sceneId": 0
+                }
+            })
+            .to_string(),
+        )
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["key", "dim-"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+
+    assert_eq!(server.finish(), 1);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(set_params.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn quiet_list_has_empty_stdout() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["--quiet", "list"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "stdout inesperado: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn quiet_json_list_is_valid_json() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["--quiet", "list", "--json"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("stdout debe ser JSON");
+    assert_eq!(value["schema_version"], Value::from(1));
+    assert_eq!(value["target"]["mode"], Value::from("all"));
+    assert_eq!(value["lights"].as_array().unwrap().len(), 1);
+    assert_eq!(value["errors"].as_array().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn list_json_has_schema_contract() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    let server = FakeServer::spawn_on(("127.0.0.1", 38899), 1, |_request, _index| {
+        Some(
+            json!({
+                "method": "getPilot",
+                "env": "pro",
+                "result": {
+                    "mac": "a8bb50fa61f0",
+                    "rssi": -57,
+                    "state": true,
+                    "dimming": 70,
+                    "sceneId": 0,
+                    "r": 255,
+                    "g": 0,
+                    "b": 0
+                }
+            })
+            .to_string(),
+        )
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["list", "--json"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+
+    assert_eq!(server.finish(), 1);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("stdout debe ser JSON");
+    assert_eq!(value["schema_version"], Value::from(1));
+    assert_eq!(value["target"]["mode"], Value::from("all"));
+    assert!(value["target"]["light"].is_null());
+    assert!(value["target"]["group"].is_null());
+    let lights = value["lights"].as_array().unwrap();
+    assert_eq!(lights.len(), 1);
+    let light = &lights[0];
+    assert_eq!(light["mac"], Value::from("a8bb50fa61f0"));
+    assert_eq!(light["id"], Value::from("prueba"));
+    assert_eq!(light["online"], Value::Bool(true));
+    assert_eq!(light["rssi"], Value::from(-57));
+    assert_eq!(light["pending"], Value::Bool(false));
+    assert!(light["error"].is_null());
+    assert_eq!(light["capabilities"]["rgb"], Value::Bool(true));
+    assert_eq!(light["capabilities"]["cct_range"], json!([2200, 6500]));
+    assert_eq!(light["capabilities"]["dimmable"], Value::Bool(true));
+    assert_eq!(light["state"]["on"], Value::Bool(true));
+    assert_eq!(light["state"]["dimming"], Value::from(70));
+    assert_eq!(light["state"]["color"]["mode"], Value::from("rgb"));
+    assert_eq!(light["state"]["color"]["rgb"], Value::from("ff0000"));
+    assert_eq!(value["errors"].as_array().unwrap().len(), 0);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn list_json_offline_light_reports_error() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["list", "--json"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("stdout debe ser JSON");
+    let light = &value["lights"][0];
+    assert_eq!(light["online"], Value::Bool(false));
+    assert!(light["rssi"].is_null());
+    assert!(light["state"].is_null());
+    assert!(
+        light["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty())
+    );
+    let errors = value["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["light"], Value::from("prueba"));
+    assert_eq!(errors[0]["mac"], Value::from("a8bb50fa61f0"));
+    assert!(
+        errors[0]["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty())
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn list_json_scene_state() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    let server = FakeServer::spawn_on(("127.0.0.1", 38899), 1, |_request, _index| {
+        Some(
+            json!({
+                "method": "getPilot",
+                "env": "pro",
+                "result": {
+                    "mac": "a8bb50fa61f0",
+                    "rssi": -60,
+                    "state": true,
+                    "dimming": 100,
+                    "sceneId": 11,
+                    "temp": 2700
+                }
+            })
+            .to_string(),
+        )
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["list", "--json"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+
+    assert_eq!(server.finish(), 1);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("stdout debe ser JSON");
+    let color = &value["lights"][0]["state"]["color"];
+    assert_eq!(color["mode"], Value::from("scene"));
+    assert_eq!(color["scene"], Value::from(11));
+    assert_eq!(color["name"], Value::from("Warm white"));
+    assert!(color["speed"].is_null());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn discover_add_persists_model_and_firmware() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = temp_root();
+    std::fs::create_dir_all(&root).unwrap();
+    let server = StopServer::spawn_on(("127.0.0.1", 38899), |request| {
+        match request.get("method").and_then(Value::as_str) {
+            Some("getPilot") => Some(
+                json!({
+                    "method": "getPilot",
+                    "env": "pro",
+                    "result": {
+                        "mac": "a8bb50fa61f0",
+                        "rssi": -50,
+                        "state": true,
+                        "dimming": 40,
+                        "sceneId": 0
+                    }
+                })
+                .to_string(),
+            ),
+            Some("getSystemConfig") => Some(
+                json!({
+                    "method": "getSystemConfig",
+                    "env": "pro",
+                    "result": {
+                        "mac": "a8bb50fa61f0",
+                        "moduleName": "ESP01_SHRGB1C_31",
+                        "fwVersion": "1.35.0",
+                        "homeId": 1,
+                        "roomId": 2,
+                        "rgn": "eu"
+                    }
+                })
+                .to_string(),
+            ),
+            Some("getModelConfig") => Some(
+                json!({
+                    "method": "getModelConfig",
+                    "env": "pro",
+                    "result": {"cctRange": [2200, 2700, 6500, 6500], "pwmFreq": 1000}
+                })
+                .to_string(),
+            ),
+            _ => None,
+        }
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["discover", "--json", "--add", "--subnet", "127.0.0.1/32"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+
+    assert!(
+        server.finish() >= 6,
+        "discovery hizo menos requests de los esperados"
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _: Value = serde_json::from_slice(&output.stdout).expect("discover --json debe ser JSON");
+
+    let lights: Value =
+        serde_json::from_slice(&std::fs::read(root.join("openwiz/lights.json")).unwrap()).unwrap();
+    assert_eq!(lights["schema_version"], Value::from(1));
+    assert_eq!(
+        lights["lights"][0]["model"].as_str(),
+        Some("ESP01_SHRGB1C_31")
+    );
+    assert_eq!(lights["lights"][0]["fw_version"].as_str(), Some("1.35.0"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn missing_home_and_xdg_is_a_controlled_error() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["list"])
+        .current_dir(&root)
+        .env_clear()
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("HOME") || stderr.contains("XDG"),
+        "stderr: {stderr}"
+    );
+    assert!(!root.join(".config").exists(), "no debe crear ./.config");
+    assert!(!root.join("openwiz").exists(), "no debe crear ./openwiz");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn invalid_target_falls_back_to_all() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    std::fs::write(
+        root.join("openwiz/config.toml"),
+        "schema_version = 1\n\n[settings]\ntarget = \"fantasma\"\n",
+    )
+    .unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured);
+    let server = FakeServer::spawn_on(
+        ("127.0.0.1", 38899),
+        2,
+        move |request, _index| match request.get("method").and_then(Value::as_str) {
+            Some("setPilot") => {
+                captured_clone
+                    .lock()
+                    .unwrap()
+                    .push(request.get("params").cloned().unwrap_or(Value::Null));
+                Some(
+                    json!({
+                        "method": "setPilot",
+                        "env": "pro",
+                        "result": {"success": true}
+                    })
+                    .to_string(),
+                )
+            }
+            Some("getPilot") => Some(
+                json!({
+                    "method": "getPilot",
+                    "env": "pro",
+                    "result": {
+                        "mac": "a8bb50fa61f0",
+                        "rssi": -50,
+                        "state": true,
+                        "dimming": 40,
+                        "sceneId": 0
+                    }
+                })
+                .to_string(),
+            ),
+            _ => None,
+        },
+    );
+
+    let on = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["on"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+    assert!(
+        on.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&on.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&on.stderr).contains("target «fantasma» no existe; usando all")
+    );
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    assert_eq!(
+        captured.lock().unwrap()[0]
+            .get("state")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let list = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["list", "--json"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    let value: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(value["target"]["mode"], Value::from("all"));
+    assert_eq!(server.finish(), 2);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn removing_last_light_of_target_group_resets_target() {
+    let root = temp_root();
+    let config_dir = root.join("openwiz");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("lights.json"),
+        br#"{"schema_version":1,"lights":[
+            {"id":"uno","name":"Uno","mac":"a8bb50fa61f0","group":"sala","order":10},
+            {"id":"dos","name":"Dos","mac":"a8bb50fa61f1","group":"sala","order":20}
+        ]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "schema_version = 1\n\n[settings]\ntarget = \"group:sala\"\n",
+    )
+    .unwrap();
+
+    let run = |reference: &str| {
+        Command::new(env!("CARGO_BIN_EXE_openwiz"))
+            .args(["lights", "remove", reference])
+            .env("XDG_CONFIG_HOME", &root)
+            .env("XDG_CACHE_HOME", &root)
+            .output()
+            .unwrap()
+    };
+
+    let first = run("uno");
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(config_dir.join("config.toml")).unwrap()).unwrap();
+    assert_eq!(config["settings"]["target"].as_str(), Some("group:sala"));
+
+    let second = run("dos");
+    assert!(
+        second.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(config_dir.join("config.toml")).unwrap()).unwrap();
+    assert_eq!(config["settings"]["target"].as_str(), Some("all"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn duplicate_ip_light_does_not_hit_the_other_light() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = temp_root();
+    let config_dir = root.join("openwiz");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("lights.json"),
+        br#"{"schema_version":1,"lights":[
+            {"id":"uno","name":"Uno","mac":"a8bb50fa61f0","last_ip":"127.0.0.1","order":10},
+            {"id":"dos","name":"Dos","mac":"a8bb50fa61f1","last_ip":"127.0.0.1","order":20}
+        ]}"#,
+    )
+    .unwrap();
+    let server = StopServer::spawn_on(("127.0.0.1", 38899), |_request| None);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["on", "--light", "dos"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert_eq!(
+        server.finish(),
+        0,
+        "la segunda luz no debe pegarle a la IP de la primera"
+    );
+    let lights: Value =
+        serde_json::from_slice(&std::fs::read(config_dir.join("lights.json")).unwrap()).unwrap();
+    assert_eq!(lights["lights"][0]["last_ip"], Value::from("127.0.0.1"));
+    assert!(lights["lights"][1]["last_ip"].is_null());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn lights_add_offline_without_ip_creates_entry() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = temp_root();
+    std::fs::create_dir_all(&root).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["lights", "add", "b0b1b2b3b4b5"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("sin IP conocida"));
+    let lights: Value =
+        serde_json::from_slice(&std::fs::read(root.join("openwiz/lights.json")).unwrap()).unwrap();
+    assert_eq!(lights["lights"][0]["mac"], Value::from("b0b1b2b3b4b5"));
+    assert!(lights["lights"][0]["last_ip"].is_null());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn lights_add_offline_with_ip_uses_it() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = temp_root();
+    std::fs::create_dir_all(&root).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["lights", "add", "c0c1c2c3c4c5", "--ip", "192.0.2.77"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lights: Value =
+        serde_json::from_slice(&std::fs::read(root.join("openwiz/lights.json")).unwrap()).unwrap();
+    assert_eq!(lights["lights"][0]["last_ip"], Value::from("192.0.2.77"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn lights_add_invalid_mac_exits_2() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["lights", "add", "no-es-mac"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("MAC inválida"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn lights_add_existing_mac_updates_name_and_ip() {
+    let root = key_fixture();
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args([
+            "lights",
+            "add",
+            "a8bb50fa61f0",
+            "--name",
+            "Actualizada",
+            "--ip",
+            "192.0.2.88",
+        ])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lights: Value =
+        serde_json::from_slice(&std::fs::read(root.join("openwiz/lights.json")).unwrap()).unwrap();
+    assert_eq!(lights["lights"].as_array().unwrap().len(), 1);
+    assert_eq!(lights["lights"][0]["id"], Value::from("prueba"));
+    assert_eq!(lights["lights"][0]["name"], Value::from("Actualizada"));
+    assert_eq!(lights["lights"][0]["last_ip"], Value::from("192.0.2.88"));
     let _ = std::fs::remove_dir_all(root);
 }

@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use serde::Serialize;
 use serde_json::json;
 
 use crate::{
@@ -15,60 +16,69 @@ use crate::{
     discovery::{self, DiscoverOptions},
     lock::Lock,
     proto::{Pilot, SetPilotParams, UdpClient},
-    store::{Light, Store, suggested_name, validate_name},
+    store::{Capabilities, Light, Store, suggested_name, validate_name},
     target::{self, Target},
 };
 
 pub const TEMP_STEP: u32 = 500;
 const STATE_TIMEOUT: Duration = Duration::from_millis(300);
 const PARALLEL_LIMIT: usize = 8;
+const DEFAULT_DIMMING: u8 = 70;
+const OUTPUT_SCHEMA_VERSION: u32 = 1;
 
 const PRESETS: [(u8, u8, u8); 9] = [
-    (255, 0, 0),
-    (255, 128, 0),
-    (255, 215, 0),
-    (0, 255, 0),
-    (0, 255, 255),
-    (0, 0, 255),
-    (138, 43, 226),
-    (255, 105, 180),
-    (255, 255, 255),
+    (0xFF, 0x00, 0x00),
+    (0xFF, 0x6A, 0x00),
+    (0xFF, 0xD0, 0x00),
+    (0x00, 0xC8, 0x53),
+    (0x00, 0xE5, 0xFF),
+    (0x00, 0x40, 0xFF),
+    (0x7C, 0x4D, 0xFF),
+    (0xFF, 0x00, 0xC8),
+    (0xFF, 0x4D, 0x6D),
 ];
 
-/// Nombres de las escenas WiZ 1..32.
-const SCENES: [&str; 32] = [
-    "Ocean",
-    "Romance",
-    "Sunset",
-    "Party",
-    "Fireplace",
-    "Cozy",
-    "Forest",
-    "Pastel",
-    "Wake up",
-    "Bedtime",
-    "Warm white",
-    "Daylight",
-    "Cool white",
-    "Night light",
-    "Focus",
-    "Relax",
-    "True colors",
-    "TV time",
-    "Plant growth",
-    "Spring",
-    "Summer",
-    "Fall",
-    "Winter",
-    "Christmas",
-    "Halloween",
-    "Deep dive",
-    "Jungle",
-    "Mojito",
-    "Club",
-    "Dusk",
-    "Snooze",
-    "White",
+/// Tabla autoritativa de escenas de pywizlight. Los IDs 1..32 son los que
+/// recorren `scene next/prev`; 40 y 1000 se pueden pedir explícitamente.
+const SCENES: &[(u32, &str)] = &[
+    (1, "Ocean"),
+    (2, "Romance"),
+    (3, "Sunset"),
+    (4, "Party"),
+    (5, "Fireplace"),
+    (6, "Cozy"),
+    (7, "Forest"),
+    (8, "Pastel colors"),
+    (9, "Wake-up"),
+    (10, "Bedtime"),
+    (11, "Warm white"),
+    (12, "Daylight"),
+    (13, "Cool white"),
+    (14, "Night light"),
+    (15, "Focus"),
+    (16, "Relax"),
+    (17, "True colors"),
+    (18, "TV time"),
+    (19, "Plantgrowth"),
+    (20, "Spring"),
+    (21, "Summer"),
+    (22, "Fall"),
+    (23, "Deep dive"),
+    (24, "Jungle"),
+    (25, "Mojito"),
+    (26, "Club"),
+    (27, "Christmas"),
+    (28, "Halloween"),
+    (29, "Candlelight"),
+    (30, "Golden white"),
+    (31, "Pulse"),
+    (32, "Steampunk"),
+    (33, "Diwali"),
+    (34, "White"),
+    (35, "Alarm"),
+    (36, "Snowy sky"),
+    (40, "Dim-to-warm"),
+    (1000, "Rhythm"),
 ];
 
 #[derive(Debug, Parser)]
@@ -83,6 +93,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub quiet: bool,
 
+    /// Salida JSON (list, discover).
+    #[arg(long, global = true)]
+    pub json: bool,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -91,18 +105,12 @@ pub struct Cli {
 pub enum Command {
     /// Lista las luces configuradas y su estado actual.
     List {
-        /// Salida JSON.
-        #[arg(long)]
-        json: bool,
         /// Incluye luces ocultas.
         #[arg(long)]
         all: bool,
     },
     /// Busca luces en la red local.
     Discover {
-        /// Salida JSON.
-        #[arg(long)]
-        json: bool,
         /// CIDR adicional, por ejemplo 192.168.100.0/24.
         #[arg(long, value_name = "CIDR")]
         subnet: Option<String>,
@@ -189,6 +197,9 @@ pub enum LightsCommand {
         mac: String,
         #[arg(long)]
         name: Option<String>,
+        /// IP conocida si la luz está offline.
+        #[arg(long, value_name = "IP")]
+        ip: Option<String>,
     },
 }
 
@@ -264,26 +275,37 @@ pub fn parse_color(value: &str) -> Result<(u8, u8, u8)> {
 pub fn parse_scene(value: &str, current: Option<u32>) -> Result<u32> {
     let value = value.trim();
     match value.to_ascii_lowercase().as_str() {
-        "next" => return Ok(current.unwrap_or(0) % 32 + 1),
-        "prev" => {
-            let current = current.unwrap_or(1);
-            return Ok(if current <= 1 { 32 } else { current - 1 });
-        }
+        "next" => return Ok(next_scene(current)),
+        "prev" => return Ok(previous_scene(current)),
         _ => {}
     }
     if let Ok(number) = value.parse::<u32>() {
-        return if (1..=32).contains(&number) {
+        return if SCENES.iter().any(|(id, _)| *id == number) {
             Ok(number)
         } else {
-            Err(coded(2, format!("la escena {number} no existe (1..32)")))
+            Err(coded(2, format!("la escena {number} no existe")))
         };
     }
     let key = scene_key(value);
     SCENES
         .iter()
-        .position(|name| scene_key(name) == key)
-        .map(|index| index as u32 + 1)
+        .find(|(_, name)| scene_key(name) == key)
+        .map(|(id, _)| *id)
         .ok_or_else(|| coded(2, format!("no conozco la escena «{value}»")))
+}
+
+fn next_scene(current: Option<u32>) -> u32 {
+    match current {
+        Some(id) if (1..=32).contains(&id) => id % 32 + 1,
+        _ => 1,
+    }
+}
+
+fn previous_scene(current: Option<u32>) -> u32 {
+    match current {
+        Some(id) if (2..=32).contains(&id) => id - 1,
+        _ => 32,
+    }
 }
 
 fn scene_key(value: &str) -> String {
@@ -295,16 +317,19 @@ fn scene_key(value: &str) -> String {
 }
 
 pub fn scene_name(id: u32) -> &'static str {
-    id.checked_sub(1)
-        .and_then(|index| SCENES.get(index as usize).copied())
+    SCENES
+        .iter()
+        .find(|(scene_id, _)| *scene_id == id)
+        .map(|(_, name)| *name)
         .unwrap_or("desconocida")
 }
 
 pub fn run(cli: Cli) -> Result<()> {
     let quiet = cli.quiet;
+    let json = cli.json;
     match cli.command {
-        Command::List { json, all } => command_list(json, all, quiet),
-        Command::Discover { json, subnet, add } => command_discover(json, subnet, add, quiet),
+        Command::List { all } => command_list(json, all, quiet),
+        Command::Discover { subnet, add } => command_discover(json, subnet, add, quiet),
         Command::On { light } => command_power(light.as_deref(), Some(true), false, quiet),
         Command::Off { light } => command_power(light.as_deref(), Some(false), false, quiet),
         Command::Toggle { light } => {
@@ -318,28 +343,84 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Lights { command } => match command {
             LightsCommand::Rename { reference, name } => command_rename(&reference, &name, quiet),
             LightsCommand::Remove { reference } => command_remove(&reference, quiet),
-            LightsCommand::Add { mac, name } => command_add(&mac, name.as_deref(), quiet),
+            LightsCommand::Add { mac, name, ip } => {
+                command_add(&mac, name.as_deref(), ip.as_deref(), quiet)
+            }
         },
         Command::Target { value } => command_target(value.as_deref(), quiet),
         Command::Key { action } => command_key(&action),
     }
 }
 
+#[derive(Debug, Serialize)]
+struct LightsOutput {
+    schema_version: u32,
+    target: TargetOutput,
+    lights: Vec<LightOutput>,
+    errors: Vec<LightError>,
+}
+
+#[derive(Debug, Serialize)]
+struct TargetOutput {
+    mode: String,
+    light: Option<String>,
+    group: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct LightOutput {
+    mac: String,
+    id: String,
+    name: String,
+    ip: Option<String>,
+    room: String,
+    group: Option<String>,
+    order: u32,
+    hidden: bool,
+    capabilities: Capabilities,
+    model: Option<String>,
+    fw_version: Option<String>,
+    online: bool,
+    rssi: Option<i32>,
+    pending: bool,
+    error: Option<String>,
+    state: Option<StateOutput>,
+}
+
+#[derive(Debug, Serialize)]
+struct StateOutput {
+    on: bool,
+    dimming: Option<u8>,
+    color: ColorOutput,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+enum ColorOutput {
+    Rgb {
+        rgb: String,
+    },
+    Temp {
+        temp: u16,
+    },
+    Scene {
+        scene: u32,
+        name: String,
+        speed: Option<u8>,
+    },
+    Unknown,
+}
+
+#[derive(Debug, Serialize)]
+struct LightError {
+    light: String,
+    mac: String,
+    error: String,
+}
+
 fn command_list(json: bool, all: bool, quiet: bool) -> Result<()> {
     let store = Store::load()?;
-    if store.lights.lights.is_empty() {
-        if json {
-            println!("[]");
-            if !quiet {
-                eprintln!("openwiz: no hay luces configuradas; ejecutá `openwiz discover --add`");
-            }
-        } else if !quiet {
-            println!("No hay luces configuradas. Ejecutá `openwiz discover --add`.");
-        }
-        return Ok(());
-    }
-
-    let visible_indices: Vec<usize> = store
+    let mut indices: Vec<usize> = store
         .lights
         .lights
         .iter()
@@ -347,30 +428,32 @@ fn command_list(json: bool, all: bool, quiet: bool) -> Result<()> {
         .filter(|(_, light)| all || !light.hidden)
         .map(|(index, _)| index)
         .collect();
-    let pilots = parallel_map(&visible_indices, PARALLEL_LIMIT, |index| {
-        pilot_for(&store.lights.lights[index])
+    indices.sort_by(|left, right| {
+        let left = &store.lights.lights[*left];
+        let right = &store.lights.lights[*right];
+        left.order
+            .cmp(&right.order)
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
     });
 
     if json {
-        let mut result = Vec::new();
-        for (index, pilot) in &pilots {
-            let light = &store.lights.lights[*index];
-            result.push(json!({
-                "id": light.id,
-                "name": light.name,
-                "mac": light.mac,
-                "room": light.room,
-                "group": light.group,
-                "hidden": light.hidden,
-                "ip": light.last_ip,
-                "online": pilot.is_some(),
-                "pilot": pilot,
-            }));
-        }
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        let output = build_lights_output(&store, &indices);
+        println!("{}", serde_json::to_string_pretty(&output)?);
         return Ok(());
     }
 
+    if quiet {
+        return Ok(());
+    }
+
+    if store.lights.lights.is_empty() {
+        println!("No hay luces configuradas. Ejecutá `openwiz discover --add`.");
+        return Ok(());
+    }
+
+    let pilots = parallel_map(&indices, PARALLEL_LIMIT, |index| {
+        pilot_for(&store.lights.lights[index])
+    });
     let mut rows = Vec::new();
     for (index, pilot) in &pilots {
         let light = &store.lights.lights[*index];
@@ -426,12 +509,119 @@ fn command_list(json: bool, all: bool, quiet: bool) -> Result<()> {
     Ok(())
 }
 
-fn pilot_for(light: &Light) -> Option<Pilot> {
-    let ip = ip_of(light).ok()?;
-    let addr = SocketAddr::new(ip.into(), crate::proto::PORT);
-    UdpClient::with_options(addr, STATE_TIMEOUT, 0)
+fn build_lights_output(store: &Store, indices: &[usize]) -> LightsOutput {
+    let results = parallel_map(indices, PARALLEL_LIMIT, |index| {
+        pilot_result(&store.lights.lights[index])
+    });
+    let mut lights = Vec::with_capacity(results.len());
+    let mut errors = Vec::new();
+    for (index, result) in results {
+        let light = &store.lights.lights[index];
+        let (online, rssi, state, error) = match result {
+            Ok(pilot) => (
+                true,
+                Some(pilot.rssi),
+                Some(StateOutput {
+                    on: pilot.state,
+                    dimming: pilot.dimming,
+                    color: color_output(&pilot),
+                }),
+                None,
+            ),
+            Err(error) => {
+                errors.push(LightError {
+                    light: light.id.clone(),
+                    mac: light.mac.clone(),
+                    error: error.clone(),
+                });
+                (false, None, None, Some(error))
+            }
+        };
+        lights.push(LightOutput {
+            mac: light.mac.clone(),
+            id: light.id.clone(),
+            name: light.name.clone(),
+            ip: light.last_ip.clone(),
+            room: light.room.clone(),
+            group: light.group.clone(),
+            order: light.order,
+            hidden: light.hidden,
+            capabilities: light.capabilities.clone(),
+            model: light.model.clone(),
+            fw_version: light.fw_version.clone(),
+            online,
+            rssi,
+            pending: false,
+            error,
+            state,
+        });
+    }
+    LightsOutput {
+        schema_version: OUTPUT_SCHEMA_VERSION,
+        target: target_output(store),
+        lights,
+        errors,
+    }
+}
+
+fn target_output(store: &Store) -> TargetOutput {
+    match target::active_target(&store.lights.lights, &store.config.settings.target) {
+        Target::All => TargetOutput {
+            mode: "all".to_string(),
+            light: None,
+            group: None,
+        },
+        Target::Group(group) => TargetOutput {
+            mode: "group".to_string(),
+            light: None,
+            group: Some(group),
+        },
+        Target::Light(index) => TargetOutput {
+            mode: "light".to_string(),
+            light: Some(store.lights.lights[index].id.clone()),
+            group: None,
+        },
+    }
+}
+
+fn color_output(pilot: &Pilot) -> ColorOutput {
+    if let Some((r, g, b)) = pilot.rgb() {
+        return ColorOutput::Rgb {
+            rgb: format!("{r:02x}{g:02x}{b:02x}"),
+        };
+    }
+    if let Some(scene) = pilot.scene_id.filter(|scene| *scene > 0) {
+        return ColorOutput::Scene {
+            scene,
+            name: scene_name(scene).to_string(),
+            speed: None,
+        };
+    }
+    if let Some(temp) = pilot.temp {
+        return ColorOutput::Temp { temp };
+    }
+    ColorOutput::Unknown
+}
+
+fn pilot_result(light: &Light) -> std::result::Result<Pilot, String> {
+    let client = state_client(light).map_err(|error| error.to_string())?;
+    client
         .get_pilot()
-        .ok()
+        .map_err(|error| format!("{}: {error}", light.name))
+}
+
+fn pilot_for(light: &Light) -> Option<Pilot> {
+    pilot_result(light).ok()
+}
+
+fn state_client(light: &Light) -> Result<UdpClient> {
+    let ip = ip_of(light)?;
+    let addr = SocketAddr::new(ip.into(), crate::proto::PORT);
+    Ok(UdpClient::with_options(addr, STATE_TIMEOUT, 0))
+}
+
+fn action_client(light: &Light) -> Result<UdpClient> {
+    Ok(UdpClient::new(ip_of(light)?.into()))
 }
 
 /// Ejecuta `task` sobre los índices en orden, con concurrencia acotada.
@@ -464,6 +654,7 @@ fn command_discover(json: bool, subnet: Option<String>, add: bool, quiet: bool) 
         subnet,
         probe_ips: known_ips(&store),
         timeout: discovery::DEFAULT_DISCOVERY_TIMEOUT,
+        quiet,
     };
     let found = discovery::discover(&options)?;
 
@@ -487,22 +678,34 @@ fn command_discover(json: bool, subnet: Option<String>, add: bool, quiet: bool) 
     if add {
         for light in &found {
             if let Some(index) = store.find_by_mac(&light.mac) {
-                let existing = &mut store.lights.lights[index];
-                if existing.last_ip.as_deref() != Some(&light.ip.to_string()) {
-                    existing.last_ip = Some(light.ip.to_string());
-                    changed = true;
+                {
+                    let existing = &mut store.lights.lights[index];
+                    let capabilities = light.capabilities();
+                    if !existing.capabilities.rgb && capabilities.rgb {
+                        existing.capabilities.rgb = true;
+                        changed = true;
+                    }
+                    if existing.capabilities.cct_range.is_none() && capabilities.cct_range.is_some()
+                    {
+                        existing.capabilities.cct_range = capabilities.cct_range;
+                        changed = true;
+                    }
+                    if !existing.capabilities.dimmable && capabilities.dimmable {
+                        existing.capabilities.dimmable = true;
+                        changed = true;
+                    }
+                    let model = non_empty_string(light.model_name());
+                    if model.is_some() && existing.model != model {
+                        existing.model = model;
+                        changed = true;
+                    }
+                    let fw_version = light.fw_version().map(str::to_string);
+                    if fw_version.is_some() && existing.fw_version != fw_version {
+                        existing.fw_version = fw_version;
+                        changed = true;
+                    }
                 }
-                let capabilities = light.capabilities();
-                if !existing.capabilities.rgb && capabilities.rgb {
-                    existing.capabilities.rgb = true;
-                    changed = true;
-                }
-                if existing.capabilities.cct_range.is_none() && capabilities.cct_range.is_some() {
-                    existing.capabilities.cct_range = capabilities.cct_range;
-                    changed = true;
-                }
-                if !existing.capabilities.dimmable && capabilities.dimmable {
-                    existing.capabilities.dimmable = true;
+                if set_light_ip(&mut store, index, &light.ip.to_string()) {
                     changed = true;
                 }
             } else {
@@ -512,9 +715,12 @@ fn command_discover(json: bool, subnet: Option<String>, add: bool, quiet: bool) 
                     mac: light.mac.clone(),
                     last_ip: Some(light.ip.to_string()),
                     capabilities: light.capabilities(),
+                    model: non_empty_string(light.model_name()),
+                    fw_version: light.fw_version().map(str::to_string),
                     ..Default::default()
                 };
-                store.add_light(new_light)?;
+                let index = store.add_light(new_light)?;
+                set_light_ip(&mut store, index, &light.ip.to_string());
                 added += 1;
                 changed = true;
             }
@@ -547,7 +753,7 @@ fn command_discover(json: bool, subnet: Option<String>, add: bool, quiet: bool) 
             })
             .collect();
         println!("{}", serde_json::to_string_pretty(&entries)?);
-    } else {
+    } else if !quiet {
         let mut rows = Vec::new();
         for light in &found {
             let known = known_macs.contains(&light.mac);
@@ -575,8 +781,12 @@ fn command_discover(json: bool, subnet: Option<String>, add: bool, quiet: bool) 
         print_table(&["IP", "MAC", "MODELO", "ESTADO", "ORIGEN", "RSSI"], &rows);
     }
 
-    if add && !quiet && added > 0 {
-        println!("Agregadas {added} luz/luces nuevas.");
+    if add && added > 0 {
+        if json {
+            eprintln!("openwiz: agregadas {added} luz/luces nuevas.");
+        } else if !quiet {
+            println!("Agregadas {added} luz/luces nuevas.");
+        }
     }
     Ok(())
 }
@@ -587,29 +797,37 @@ fn command_power(
     toggle: bool,
     quiet: bool,
 ) -> Result<()> {
-    let store = Store::load()?;
+    let mut store = Store::load()?;
     require_lights(&store)?;
-    let indices = selected_indices(&store, reference)?;
+    let indices = selected_indices(&mut store, reference)?;
+    let total = indices.len();
     let results = parallel_map(&indices, PARALLEL_LIMIT, |index| {
         let light = &store.lights.lights[index];
         (|| -> Result<bool> {
-            let ip = ip_of(light)?;
-            let client = UdpClient::new(ip.into());
             let desired = if toggle {
-                !client
+                !state_client(light)?
                     .get_pilot()
                     .map_err(|error| device_error(&light.name, error))?
                     .state
             } else {
                 state.unwrap_or(true)
             };
-            client
-                .set_pilot(&SetPilotParams {
-                    state: Some(desired),
-                    ..Default::default()
-                })
-                .map_err(|error| device_error(&light.name, error))?;
-            Ok(desired)
+            let params = SetPilotParams {
+                state: Some(desired),
+                ..Default::default()
+            };
+            let sent = if toggle {
+                action_client(light)?.set_pilot_once(&params)
+            } else {
+                action_client(light)?.set_pilot(&params)
+            };
+            match sent {
+                Ok(()) => Ok(desired),
+                Err(error) if toggle && error.exit_code() == 4 => {
+                    Err(uncertain_send(&light.name, "toggle", light))
+                }
+                Err(error) => Err(device_error(&light.name, error)),
+            }
         })()
     });
 
@@ -628,76 +846,117 @@ fn command_power(
                     );
                 }
             }
-            Err(error) => failures.push(error.to_string()),
+            Err(error) => failures.push(error),
         }
     }
-    finish(ok, failures)
+    finish(ok, total, failures)
 }
 
 fn command_dim(value: &str, reference: Option<&str>, quiet: bool) -> Result<()> {
-    let store = Store::load()?;
+    let mut store = Store::load()?;
     require_lights(&store)?;
-    let indices = selected_indices(&store, reference)?;
+    let indices = selected_indices(&mut store, reference)?;
     let adjust = parse_adjust(value, "brillo")?;
     let _lock = Lock::acquire()?;
 
+    let total = indices.len();
     let results = parallel_map(&indices, PARALLEL_LIMIT, |index| {
         let light = &store.lights.lights[index];
-        (|| -> Result<u8> {
-            let ip = ip_of(light)?;
-            let client = UdpClient::new(ip.into());
+        (|| -> Result<Option<u8>> {
+            let relative = matches!(adjust, Adjust::Relative(_));
             let dimming = match adjust {
                 Adjust::Absolute(value) => clamp_dim(value),
                 Adjust::Relative(delta) => {
-                    let pilot = client
+                    let pilot = state_client(light)?
                         .get_pilot()
                         .map_err(|error| device_error(&light.name, error))?;
+                    if !pilot.state {
+                        if delta < 0 {
+                            return Ok(None);
+                        }
+                        let params = SetPilotParams {
+                            state: Some(true),
+                            dimming: Some(DEFAULT_DIMMING),
+                            ..Default::default()
+                        };
+                        return match action_client(light)?.set_pilot_once(&params) {
+                            Ok(()) => Ok(Some(DEFAULT_DIMMING)),
+                            Err(error) if error.exit_code() == 4 => {
+                                Err(uncertain_relative(&light.name, "dim+"))
+                            }
+                            Err(error) => Err(device_error(&light.name, error)),
+                        };
+                    }
                     let current = pilot.dimming.ok_or_else(|| {
                         coded(1, format!("{}: no informó el brillo actual", light.name))
                     })?;
                     clamp_dim(i32::from(current) + delta)
                 }
             };
-            client
-                .set_pilot(&SetPilotParams {
-                    dimming: Some(dimming),
-                    ..Default::default()
-                })
-                .map_err(|error| device_error(&light.name, error))?;
-            Ok(dimming)
+            let params = SetPilotParams {
+                dimming: Some(dimming),
+                ..Default::default()
+            };
+            let sent = if relative {
+                action_client(light)?.set_pilot_once(&params)
+            } else {
+                action_client(light)?.set_pilot(&params)
+            };
+            match sent {
+                Ok(()) => Ok(Some(dimming)),
+                Err(error) if relative && error.exit_code() == 4 => {
+                    Err(uncertain_relative(&light.name, value.trim()))
+                }
+                Err(error) => Err(device_error(&light.name, error)),
+            }
         })()
     });
 
     let mut ok = 0;
     let mut failures = Vec::new();
+    let mut failed_indices = Vec::new();
     for (index, result) in results {
         let light = &store.lights.lights[index];
         match result {
-            Ok(dimming) => {
+            Ok(Some(dimming)) => {
                 ok += 1;
                 if !quiet {
                     println!("{}: {dimming}%", light.name);
                 }
             }
-            Err(error) => failures.push(error.to_string()),
+            Ok(None) => {
+                ok += 1;
+                if !quiet {
+                    println!("{}: apagada, sin cambios", light.name);
+                }
+            }
+            Err(error) => {
+                if unreachable(&error) {
+                    failed_indices.push(index);
+                }
+                failures.push(error);
+            }
         }
     }
-    finish(ok, failures)
+    if refresh_ips(&mut store, &failed_indices) {
+        store.save_lights()?;
+    }
+    finish(ok, total, failures)
 }
 
 fn command_color(value: &str, reference: Option<&str>, quiet: bool) -> Result<()> {
-    let store = Store::load()?;
+    let mut store = Store::load()?;
     require_lights(&store)?;
-    let indices = selected_indices(&store, reference)?;
+    let indices = selected_indices(&mut store, reference)?;
     let (r, g, b) = parse_color(value)?;
 
+    let total = indices.len();
     let mut ok = 0;
     let mut failures = Vec::new();
     for index in indices {
         let light = &store.lights.lights[index];
         let result = (|| -> Result<()> {
-            let ip = ip_of(light)?;
-            UdpClient::new(ip.into())
+            action_client(light)?
                 .set_pilot(&SetPilotParams {
                     state: Some(true),
                     r: Some(r),
@@ -716,48 +975,58 @@ fn command_color(value: &str, reference: Option<&str>, quiet: bool) -> Result<()
                     println!("{}: #{r:02x}{g:02x}{b:02x}", light.name);
                 }
             }
-            Err(error) => failures.push(error.to_string()),
+            Err(error) => failures.push(error),
         }
     }
-    finish(ok, failures)
+    finish(ok, total, failures)
 }
 
 fn command_temp(value: &str, reference: Option<&str>, quiet: bool) -> Result<()> {
-    let store = Store::load()?;
+    let mut store = Store::load()?;
     require_lights(&store)?;
-    let indices = selected_indices(&store, reference)?;
+    let indices = selected_indices(&mut store, reference)?;
     let adjust = parse_adjust(value, "temperatura")?;
     let _lock = Lock::acquire()?;
 
+    let total = indices.len();
     let results = parallel_map(&indices, PARALLEL_LIMIT, |index| {
         let light = &store.lights.lights[index];
         (|| -> Result<u16> {
-            let ip = ip_of(light)?;
-            let client = UdpClient::new(ip.into());
+            let relative = matches!(adjust, Adjust::Relative(_));
             let (min, max) = temp_bounds(light);
             let temp = match adjust {
                 Adjust::Absolute(value) => clamp_temp(value, min, max),
                 Adjust::Relative(delta) => {
-                    let pilot = client
+                    let pilot = state_client(light)?
                         .get_pilot()
                         .map_err(|error| device_error(&light.name, error))?;
                     let current = current_temp_or_default(&pilot, light);
                     clamp_temp(i32::from(current) + delta, min, max)
                 }
             };
-            client
-                .set_pilot(&SetPilotParams {
-                    state: Some(true),
-                    temp: Some(temp),
-                    ..Default::default()
-                })
-                .map_err(|error| device_error(&light.name, error))?;
-            Ok(temp)
+            let params = SetPilotParams {
+                state: Some(true),
+                temp: Some(temp),
+                ..Default::default()
+            };
+            let sent = if relative {
+                action_client(light)?.set_pilot_once(&params)
+            } else {
+                action_client(light)?.set_pilot(&params)
+            };
+            match sent {
+                Ok(()) => Ok(temp),
+                Err(error) if relative && error.exit_code() == 4 => {
+                    Err(uncertain_relative(&light.name, value.trim()))
+                }
+                Err(error) => Err(device_error(&light.name, error)),
+            }
         })()
     });
 
     let mut ok = 0;
     let mut failures = Vec::new();
+    let mut failed_indices = Vec::new();
     for (index, result) in results {
         let light = &store.lights.lights[index];
         match result {
@@ -767,30 +1036,43 @@ fn command_temp(value: &str, reference: Option<&str>, quiet: bool) -> Result<()>
                     println!("{}: {temp}K", light.name);
                 }
             }
-            Err(error) => failures.push(error.to_string()),
+            Err(error) => {
+                if unreachable(&error) {
+                    failed_indices.push(index);
+                }
+                failures.push(error);
+            }
         }
     }
-    finish(ok, failures)
+    if refresh_ips(&mut store, &failed_indices) {
+        store.save_lights()?;
+    }
+    finish(ok, total, failures)
 }
 
 fn command_scene(value: &str, reference: Option<&str>, quiet: bool) -> Result<()> {
-    let store = Store::load()?;
+    let mut store = Store::load()?;
     require_lights(&store)?;
-    let indices = selected_indices(&store, reference)?;
+    let indices = selected_indices(&mut store, reference)?;
     let needs_current = matches!(value.trim().to_ascii_lowercase().as_str(), "next" | "prev");
     // Valida números/nombres antes de tocar la red.
     if !needs_current {
         parse_scene(value, None)?;
     }
+    // next/prev son relativos: comparten lock con dim/temp para no perder pasos.
+    let _lock = if needs_current {
+        Some(Lock::acquire()?)
+    } else {
+        None
+    };
 
+    let total = indices.len();
     let results = parallel_map(&indices, PARALLEL_LIMIT, |index| {
         let light = &store.lights.lights[index];
         (|| -> Result<u32> {
-            let ip = ip_of(light)?;
-            let client = UdpClient::new(ip.into());
             let current = if needs_current {
                 Some(
-                    client
+                    state_client(light)?
                         .get_pilot()
                         .map_err(|error| device_error(&light.name, error))?
                         .scene_id
@@ -800,19 +1082,29 @@ fn command_scene(value: &str, reference: Option<&str>, quiet: bool) -> Result<()
                 None
             };
             let scene = parse_scene(value, current)?;
-            client
-                .set_pilot(&SetPilotParams {
-                    state: Some(true),
-                    scene_id: Some(scene),
-                    ..Default::default()
-                })
-                .map_err(|error| device_error(&light.name, error))?;
-            Ok(scene)
+            let params = SetPilotParams {
+                state: Some(true),
+                scene_id: Some(scene),
+                ..Default::default()
+            };
+            let sent = if needs_current {
+                action_client(light)?.set_pilot_once(&params)
+            } else {
+                action_client(light)?.set_pilot(&params)
+            };
+            match sent {
+                Ok(()) => Ok(scene),
+                Err(error) if needs_current && error.exit_code() == 4 => {
+                    Err(uncertain_relative(&light.name, value.trim()))
+                }
+                Err(error) => Err(device_error(&light.name, error)),
+            }
         })()
     });
 
     let mut ok = 0;
     let mut failures = Vec::new();
+    let mut failed_indices = Vec::new();
     for (index, result) in results {
         let light = &store.lights.lights[index];
         match result {
@@ -822,10 +1114,18 @@ fn command_scene(value: &str, reference: Option<&str>, quiet: bool) -> Result<()
                     println!("{}: escena {scene} ({})", light.name, scene_name(scene));
                 }
             }
-            Err(error) => failures.push(error.to_string()),
+            Err(error) => {
+                if unreachable(&error) {
+                    failed_indices.push(index);
+                }
+                failures.push(error);
+            }
         }
     }
-    finish(ok, failures)
+    if refresh_ips(&mut store, &failed_indices) {
+        store.save_lights()?;
+    }
+    finish(ok, total, failures)
 }
 
 fn command_target(value: Option<&str>, quiet: bool) -> Result<()> {
@@ -882,6 +1182,16 @@ fn command_remove(reference: &str, quiet: bool) -> Result<()> {
         store.config.settings.target = "all".to_string();
         config_changed = true;
     }
+    let configured = store.config.settings.target.trim().to_string();
+    if let Some(group) = configured
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("group:"))
+        .map(|_| configured[6..].trim())
+        && !target::group_exists(&store.lights.lights, group)
+    {
+        store.config.settings.target = "all".to_string();
+        config_changed = true;
+    }
     store.save_lights()?;
     if config_changed {
         store.save_config()?;
@@ -892,44 +1202,120 @@ fn command_remove(reference: &str, quiet: bool) -> Result<()> {
     Ok(())
 }
 
-fn command_add(mac: &str, name: Option<&str>, quiet: bool) -> Result<()> {
+fn command_add(mac: &str, name: Option<&str>, ip: Option<&str>, quiet: bool) -> Result<()> {
     let mac = crate::store::normalize_mac(mac)
-        .ok_or_else(|| coded(1, format!("MAC inválida «{mac}» (se esperan 12 hex)")))?;
+        .ok_or_else(|| coded(2, format!("MAC inválida «{mac}» (se esperan 12 hex)")))?;
+    let requested_ip = match ip {
+        Some(raw) => Some(
+            raw.trim()
+                .parse::<Ipv4Addr>()
+                .map_err(|_| coded(2, format!("IP inválida «{raw}»")))?,
+        ),
+        None => None,
+    };
     let mut store = Store::load()?;
-    if store.find_by_mac(&mac).is_some() {
-        return Err(coded(1, format!("ya existe una luz con la MAC {mac}")));
+
+    if let Some(index) = store.find_by_mac(&mac) {
+        let mut changed = false;
+        if let Some(name) = name {
+            let name = validate_name(name, &store.lights.lights, Some(index))?;
+            if store.lights.lights[index].name != name {
+                store.lights.lights[index].name = name;
+                changed = true;
+            }
+        }
+        if let Some(ip) = requested_ip {
+            let ip = ip.to_string();
+            if let Some(owner) = ip_owner(&store, &ip, Some(index)) {
+                return Err(coded(
+                    2,
+                    format!(
+                        "la IP {ip} ya pertenece a «{}»",
+                        store.lights.lights[owner].name
+                    ),
+                ));
+            }
+            if store.lights.lights[index].last_ip.as_deref() != Some(&ip) {
+                store.lights.lights[index].last_ip = Some(ip);
+                changed = true;
+            }
+        }
+        if changed {
+            store.save_lights()?;
+        }
+        if !quiet {
+            let light = &store.lights.lights[index];
+            println!("actualizada: {} ({})", light.name, light.id);
+        }
+        return Ok(());
+    }
+
+    let requested_name = match name {
+        Some(name) => Some(validate_name(name, &store.lights.lights, None)?),
+        None => None,
+    };
+    let requested_ip_text = requested_ip.map(|ip| ip.to_string());
+    if let Some(ip) = &requested_ip_text
+        && let Some(owner) = ip_owner(&store, ip, None)
+    {
+        return Err(coded(
+            2,
+            format!(
+                "la IP {ip} ya pertenece a «{}»",
+                store.lights.lights[owner].name
+            ),
+        ));
     }
 
     let options = DiscoverOptions {
         probe_ips: known_ips(&store),
+        quiet,
         ..Default::default()
     };
     let found = discovery::discover(&options)?
         .into_iter()
-        .find(|light| light.mac == mac)
-        .ok_or_else(|| {
-            coded(
-                2,
-                format!("no encontré la MAC {mac} en la red; probá `openwiz discover`"),
-            )
-        })?;
+        .find(|light| light.mac == mac);
+    let discovered = found.is_some();
 
-    let name = match name {
-        Some(name) => name.to_string(),
-        None => suggested_name(found.model_name(), &found.mac, &store.lights.lights),
+    let (name, capabilities, last_ip, model, fw_version) = match found {
+        Some(found) => (
+            requested_name.unwrap_or_else(|| {
+                suggested_name(found.model_name(), &found.mac, &store.lights.lights)
+            }),
+            found.capabilities(),
+            Some(found.ip.to_string()),
+            non_empty_string(found.model_name()),
+            found.fw_version().map(str::to_string),
+        ),
+        None => (
+            requested_name.unwrap_or_else(|| suggested_name("", &mac, &store.lights.lights)),
+            Capabilities::default(),
+            requested_ip_text,
+            None,
+            None,
+        ),
     };
+
     let light = Light {
         name,
-        mac: found.mac.clone(),
-        last_ip: Some(found.ip.to_string()),
-        capabilities: found.capabilities(),
+        mac,
+        last_ip,
+        capabilities,
+        model,
+        fw_version,
         ..Default::default()
     };
-    store.add_light(light)?;
+    let index = store.add_light(light)?;
+    if let Some(ip) = store.lights.lights[index].last_ip.clone() {
+        set_light_ip(&mut store, index, &ip);
+    }
     store.save_lights()?;
     if !quiet {
-        let added = store.lights.lights.last().expect("recién agregada");
+        let added = &store.lights.lights[index];
         println!("agregada: {} ({})", added.name, added.id);
+    }
+    if !discovered && store.lights.lights[index].last_ip.is_none() {
+        eprintln!("openwiz: agregada sin IP conocida; ejecutá discover cuando esté en línea");
     }
     Ok(())
 }
@@ -938,18 +1324,26 @@ fn command_key(action: &str) -> Result<()> {
     let mut store = Store::load()?;
     let action = parse_key_action(action, store.config.settings.hotkey_brightness_step)?;
     require_lights(&store)?;
-    let target = target::active_target(&store.lights.lights, &store.config.settings.target)?;
+    let target = target::active_target(&store.lights.lights, &store.config.settings.target);
     let indices = target::indices_for(&store.lights.lights, &target);
     if indices.is_empty() {
         return Err(coded(2, "el target activo no tiene luces"));
     }
+    ensure_ip_conflicts(&mut store, &indices)?;
 
+    // En `key`, un lock ocupado significa coalescer: la pulsación en vuelo ya
+    // cubre esta acción. Salimos 0 en silencio, sin esperar 750 ms.
     let _lock = if action.needs_lock() {
-        Some(Lock::acquire()?)
+        match Lock::acquire_with_timeout(crate::lock::KEY_LOCK_TIMEOUT) {
+            Ok(lock) => Some(lock),
+            Err(error) if crate::exit_code(&error) == 3 => return Ok(()),
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };
 
+    let total = indices.len();
     let results = parallel_map(&indices, PARALLEL_LIMIT, |index| {
         apply_key(&store, index, &action)
     });
@@ -962,65 +1356,42 @@ fn command_key(action: &str) -> Result<()> {
         }
     }
 
-    let mut changed = false;
-    if !failures.is_empty() {
-        // Los errores 1/2/4 son deterministas: reintentar no aporta nada y
-        // demora el atajo. Solo descubrimos si falló la conectividad (3).
-        let mut connectivity_failures = Vec::new();
+    // Solo las acciones absolutas e idempotentes pueden reintentarse. Las
+    // relativas/de estado ya usaron un único envío y jamás se repiten.
+    if action.idempotent() && !failures.is_empty() {
+        let mut retry_indices = Vec::new();
+        let mut other_failures = Vec::new();
         for (index, error) in failures {
-            if crate::exit_code(&error) == 3 {
-                connectivity_failures.push((index, error));
+            if unreachable(&error) {
+                retry_indices.push(index);
             } else {
-                return Err(error);
+                other_failures.push(error);
             }
         }
 
-        // El camino rápido falló por conectividad: descubrimos y reintentamos.
-        let options = DiscoverOptions {
-            timeout: Duration::from_millis(1500),
-            probe_ips: known_ips(&store),
-            subnet: None,
-        };
-        if let Ok(found) = discovery::discover(&options) {
-            for light in found {
-                if let Some(index) = store.find_by_mac(&light.mac)
-                    && store.lights.lights[index].last_ip.as_deref() != Some(&light.ip.to_string())
-                {
-                    store.lights.lights[index].last_ip = Some(light.ip.to_string());
-                    changed = true;
+        if !retry_indices.is_empty() {
+            let changed = refresh_ips(&mut store, &retry_indices);
+            let retries = parallel_map(&retry_indices, PARALLEL_LIMIT, |index| {
+                apply_key(&store, index, &action)
+            });
+            for (_, result) in retries {
+                match result {
+                    Ok(()) => ok += 1,
+                    Err(error) => other_failures.push(error),
                 }
             }
-        }
-
-        let failed_indices: Vec<usize> = connectivity_failures
-            .iter()
-            .map(|(index, _)| *index)
-            .collect();
-        let retries = parallel_map(&failed_indices, PARALLEL_LIMIT, |index| {
-            apply_key(&store, index, &action)
-        });
-        let mut retry_failures = Vec::new();
-        for (index, result) in retries {
-            match result {
-                Ok(()) => ok += 1,
-                Err(error) => retry_failures.push((index, error)),
+            if changed {
+                store.save_lights()?;
             }
         }
-        failures = retry_failures;
+        failures = other_failures
+            .into_iter()
+            .map(|error| (usize::MAX, error))
+            .collect();
     }
 
-    // Una sola escritura, después de que terminaron todos los hilos.
-    if changed {
-        store.save_lights()?;
-    }
-
-    if ok == 0 {
-        if let Some((_, error)) = failures.into_iter().next() {
-            return Err(error);
-        }
-        return Err(coded(3, "ninguna luz respondió"));
-    }
-    Ok(())
+    let failures = failures.into_iter().map(|(_, error)| error).collect();
+    finish(ok, total, failures)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1036,6 +1407,10 @@ enum KeyAction {
 impl KeyAction {
     fn needs_lock(self) -> bool {
         matches!(self, Self::Toggle | Self::Dim(_) | Self::Temp(_))
+    }
+
+    fn idempotent(self) -> bool {
+        matches!(self, Self::On | Self::Off | Self::Preset(_))
     }
 }
 
@@ -1068,74 +1443,90 @@ fn parse_key_action(action: &str, brightness_step: u8) -> Result<KeyAction> {
 
 fn unsupported_key_action(action: &str) -> anyhow::Error {
     coded(
-        4,
-        format!(
-            "acción «{action}» no implementada; usá on, off, toggle, dim+/-, temp+/- o preset:1..9"
-        ),
+        2,
+        format!("acción «{action}» no válida; usá on, off, toggle, dim+/-, temp+/- o preset:1..9"),
     )
 }
 
 fn apply_key(store: &Store, index: usize, action: &KeyAction) -> Result<()> {
     let light = &store.lights.lights[index];
-    let ip = ip_of(light)?;
-    let client = UdpClient::new(ip.into());
     match *action {
-        KeyAction::On => client
+        KeyAction::On => action_client(light)?
             .set_pilot(&SetPilotParams {
                 state: Some(true),
                 ..Default::default()
             })
             .map_err(|error| device_error(&light.name, error)),
-        KeyAction::Off => client
+        KeyAction::Off => action_client(light)?
             .set_pilot(&SetPilotParams {
                 state: Some(false),
                 ..Default::default()
             })
             .map_err(|error| device_error(&light.name, error)),
         KeyAction::Toggle => {
-            let state = !client
+            let state = !state_client(light)?
                 .get_pilot()
                 .map_err(|error| device_error(&light.name, error))?
                 .state;
-            client
-                .set_pilot(&SetPilotParams {
+            set_once_handled(
+                light,
+                &SetPilotParams {
                     state: Some(state),
                     ..Default::default()
-                })
-                .map_err(|error| device_error(&light.name, error))
+                },
+                "toggle",
+            )
         }
         KeyAction::Dim(delta) => {
-            let pilot = client
+            let pilot = state_client(light)?
                 .get_pilot()
                 .map_err(|error| device_error(&light.name, error))?;
+            if !pilot.state {
+                if delta < 0 {
+                    return Ok(());
+                }
+                return set_once_handled(
+                    light,
+                    &SetPilotParams {
+                        state: Some(true),
+                        dimming: Some(DEFAULT_DIMMING),
+                        ..Default::default()
+                    },
+                    "dim+",
+                );
+            }
             let current = pilot
                 .dimming
                 .ok_or_else(|| coded(1, format!("{}: no informó el brillo", light.name)))?;
-            client
-                .set_pilot(&SetPilotParams {
+            set_once_handled(
+                light,
+                &SetPilotParams {
                     dimming: Some(clamp_dim(i32::from(current) + delta)),
                     ..Default::default()
-                })
-                .map_err(|error| device_error(&light.name, error))
+                },
+                if delta < 0 { "dim-" } else { "dim+" },
+            )
         }
         KeyAction::Temp(delta) => {
-            let pilot = client
+            let pilot = state_client(light)?
                 .get_pilot()
                 .map_err(|error| device_error(&light.name, error))?;
             let current = current_temp_or_default(&pilot, light);
             let (min, max) = temp_bounds(light);
-            client
-                .set_pilot(&SetPilotParams {
+            set_once_handled(
+                light,
+                &SetPilotParams {
                     state: Some(true),
                     temp: Some(clamp_temp(i32::from(current) + delta, min, max)),
                     ..Default::default()
-                })
-                .map_err(|error| device_error(&light.name, error))
+                },
+                if delta < 0 { "temp-" } else { "temp+" },
+            )
         }
         KeyAction::Preset(preset) => {
             let (r, g, b) = preset_color(preset)
-                .ok_or_else(|| coded(4, format!("preset:{preset} no implementado")))?;
-            client
+                .ok_or_else(|| coded(2, format!("preset:{preset} no válido")))?;
+            action_client(light)?
                 .set_pilot(&SetPilotParams {
                     state: Some(true),
                     r: Some(r),
@@ -1145,6 +1536,14 @@ fn apply_key(store: &Store, index: usize, action: &KeyAction) -> Result<()> {
                 })
                 .map_err(|error| device_error(&light.name, error))
         }
+    }
+}
+
+fn set_once_handled(light: &Light, params: &SetPilotParams, action: &str) -> Result<()> {
+    match action_client(light)?.set_pilot_once(params) {
+        Ok(()) => Ok(()),
+        Err(error) if error.exit_code() == 4 => Err(uncertain_send(&light.name, action, light)),
+        Err(error) => Err(device_error(&light.name, error)),
     }
 }
 
@@ -1180,15 +1579,103 @@ fn known_ips(store: &Store) -> Vec<Ipv4Addr> {
         .collect()
 }
 
-fn selected_indices(store: &Store, reference: Option<&str>) -> Result<Vec<usize>> {
+fn non_empty_string(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn set_light_ip(store: &mut Store, index: usize, ip: &str) -> bool {
+    let mut changed = false;
+    for (other_index, other) in store.lights.lights.iter_mut().enumerate() {
+        if other_index != index && other.last_ip.as_deref() == Some(ip) {
+            eprintln!(
+                "openwiz: la IP {ip} ya pertenecía a «{}»; se quita de esa luz",
+                other.name
+            );
+            other.last_ip = None;
+            changed = true;
+        }
+    }
+    if store.lights.lights[index].last_ip.as_deref() != Some(ip) {
+        store.lights.lights[index].last_ip = Some(ip.to_string());
+        changed = true;
+    }
+    changed
+}
+
+fn ip_owner(store: &Store, ip: &str, exclude: Option<usize>) -> Option<usize> {
+    store
+        .lights
+        .lights
+        .iter()
+        .enumerate()
+        .find(|(index, light)| Some(*index) != exclude && light.last_ip.as_deref() == Some(ip))
+        .map(|(index, _)| index)
+}
+
+fn ip_conflict(store: &Store, index: usize) -> Option<String> {
+    let ip = store.lights.lights[index].last_ip.as_deref()?;
+    if ip.is_empty() {
+        return None;
+    }
+    store
+        .lights
+        .lights
+        .iter()
+        .enumerate()
+        .any(|(other_index, other)| {
+            other_index != index && !other.hidden && other.last_ip.as_deref() == Some(ip)
+        })
+        .then(|| ip.to_string())
+}
+
+fn ensure_ip_conflicts(store: &mut Store, indices: &[usize]) -> Result<()> {
+    let conflicted: Vec<usize> = indices
+        .iter()
+        .copied()
+        .filter(|index| ip_conflict(store, *index).is_some())
+        .collect();
+    if conflicted.is_empty() {
+        return Ok(());
+    }
+
+    let options = DiscoverOptions {
+        timeout: Duration::from_millis(1500),
+        probe_ips: known_ips(store),
+        subnet: None,
+        quiet: true,
+    };
+    let found = discovery::discover(&options).unwrap_or_default();
+    let mut changed = false;
+    for index in conflicted {
+        let mac = store.lights.lights[index].mac.clone();
+        let Some(discovered) = found.iter().find(|light| light.mac == mac) else {
+            return Err(coded(
+                2,
+                format!(
+                    "conflicto de IP: «{}» comparte IP con otra luz y no la encontré por discovery; ejecutá `openwiz discover`",
+                    store.lights.lights[index].name
+                ),
+            ));
+        };
+        changed |= set_light_ip(store, index, &discovered.ip.to_string());
+    }
+    if changed {
+        store.save_lights()?;
+    }
+    Ok(())
+}
+
+fn selected_indices(store: &mut Store, reference: Option<&str>) -> Result<Vec<usize>> {
     let target = match reference {
         Some(reference) => Target::Light(target::resolve_light(&store.lights.lights, reference)?),
-        None => target::active_target(&store.lights.lights, &store.config.settings.target)?,
+        None => target::active_target(&store.lights.lights, &store.config.settings.target),
     };
     let indices = target::indices_for(&store.lights.lights, &target);
     if indices.is_empty() {
         return Err(coded(2, "el target seleccionado no tiene luces"));
     }
+    ensure_ip_conflicts(store, &indices)?;
     Ok(indices)
 }
 
@@ -1205,7 +1692,7 @@ fn require_lights(store: &Store) -> Result<()> {
 fn ip_of(light: &Light) -> Result<Ipv4Addr> {
     let ip = light.last_ip.as_deref().ok_or_else(|| {
         coded(
-            3,
+            4,
             format!(
                 "«{}» no tiene IP conocida; ejecutá `openwiz discover --add`",
                 light.name
@@ -1214,7 +1701,7 @@ fn ip_of(light: &Light) -> Result<Ipv4Addr> {
     })?;
     ip.parse().map_err(|_| {
         coded(
-            3,
+            4,
             format!("la IP guardada de «{}» no es válida", light.name),
         )
     })
@@ -1224,15 +1711,112 @@ fn device_error(name: &str, error: crate::proto::ProtoError) -> anyhow::Error {
     coded(error.exit_code(), format!("{name}: {error}"))
 }
 
-fn finish(ok: usize, failures: Vec<String>) -> Result<()> {
+fn finish(ok: usize, total: usize, failures: Vec<anyhow::Error>) -> Result<()> {
     for failure in &failures {
         eprintln!("openwiz: {failure}");
     }
-    if ok == 0 {
-        Err(coded(3, "no pude comunicarme con ninguna luz"))
-    } else {
-        Ok(())
+    if ok == total {
+        return Ok(());
     }
+    if ok == 0 {
+        let mut first_unreachable = None;
+        for error in failures {
+            if crate::exit_code(&error) != 4 {
+                return Err(error);
+            }
+            if first_unreachable.is_none() {
+                first_unreachable = Some(error);
+            }
+        }
+        if let Some(error) = first_unreachable {
+            return Err(error);
+        }
+        return Err(coded(4, "no pude comunicarme con ninguna luz"));
+    }
+    Err(coded(
+        5,
+        format!("aplicado en {ok} de {total} luces; el resto falló"),
+    ))
+}
+
+fn refresh_ips(store: &mut Store, indices: &[usize]) -> bool {
+    if indices.is_empty() {
+        return false;
+    }
+    let requested: HashSet<String> = indices
+        .iter()
+        .map(|index| store.lights.lights[*index].mac.clone())
+        .collect();
+    let options = DiscoverOptions {
+        timeout: Duration::from_millis(1500),
+        probe_ips: known_ips(store),
+        subnet: None,
+        quiet: true,
+    };
+    let Ok(found) = discovery::discover(&options) else {
+        return false;
+    };
+    let mut changed = false;
+    for light in found {
+        if !requested.contains(&light.mac) {
+            continue;
+        }
+        if let Some(index) = store.find_by_mac(&light.mac)
+            && store.lights.lights[index].last_ip.as_deref() != Some(&light.ip.to_string())
+        {
+            store.lights.lights[index].last_ip = Some(light.ip.to_string());
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn unreachable(error: &anyhow::Error) -> bool {
+    crate::exit_code(error) == 4
+}
+
+fn observed_state(light: &Light) -> String {
+    match state_client(light).and_then(|client| {
+        client
+            .get_pilot()
+            .map_err(|error| device_error(&light.name, error))
+    }) {
+        Ok(pilot) => {
+            let state = if pilot.state { "encendida" } else { "apagada" };
+            let mut details = vec![state.to_string()];
+            if let Some(dimming) = pilot.dimming {
+                details.push(format!("brillo {dimming}%"));
+            }
+            if let Some(temp) = pilot.temp {
+                details.push(format!("temp {temp}K"));
+            }
+            if let Some(scene) = pilot.scene_id.filter(|scene| *scene > 0) {
+                details.push(format!("escena {scene}"));
+            }
+            details.join(", ")
+        }
+        Err(_) => "estado desconocido (no respondió la reconciliación)".to_string(),
+    }
+}
+
+/// Error de envío único que no se debe reintentar.
+fn uncertain_send(name: &str, action: &str, light: &Light) -> anyhow::Error {
+    coded(
+        4,
+        format!(
+            "{name}: timeout al enviar {action}; no se reenvió para no duplicar. Estado observado: {}",
+            observed_state(light)
+        ),
+    )
+}
+
+fn uncertain_relative(name: &str, action: &str) -> anyhow::Error {
+    coded(
+        4,
+        format!(
+            "{name}: timeout al enviar {action}; no se reenvió por seguridad. Si hace falta, repetí la acción."
+        ),
+    )
 }
 
 fn print_table(headers: &[&str], rows: &[Vec<String>]) {
@@ -1373,11 +1957,77 @@ mod tests {
         assert_eq!(parse_scene("WarmWhite", None).unwrap(), 11);
         assert_eq!(parse_scene("next", Some(11)).unwrap(), 12);
         assert_eq!(parse_scene("next", Some(32)).unwrap(), 1);
+        assert_eq!(parse_scene("next", Some(1000)).unwrap(), 1);
         assert_eq!(parse_scene("prev", Some(1)).unwrap(), 32);
         assert_eq!(parse_scene("prev", Some(11)).unwrap(), 10);
+        assert_eq!(parse_scene("prev", Some(1000)).unwrap(), 32);
+        assert_eq!(parse_scene("1000", None).unwrap(), 1000);
+        assert_eq!(parse_scene("40", None).unwrap(), 40);
+        assert_eq!(parse_scene("christmas", None).unwrap(), 27);
+        assert_eq!(parse_scene("pastel colors", None).unwrap(), 8);
+        assert_eq!(parse_scene("pastelcolors", None).unwrap(), 8);
+        assert_eq!(parse_scene("wake up", None).unwrap(), 9);
+        assert_eq!(parse_scene("wakeup", None).unwrap(), 9);
+        assert_eq!(parse_scene("deepdive", None).unwrap(), 23);
+        assert_eq!(parse_scene("dim to warm", None).unwrap(), 40);
         assert_eq!(scene_name(11), "Warm white");
-        assert!(parse_scene("33", None).is_err());
+        assert!(parse_scene("37", None).is_err());
+        assert!(parse_scene("39", None).is_err());
         assert!(parse_scene("nope", None).is_err());
+    }
+
+    #[test]
+    fn scene_table_matches_pywizlight() {
+        let expected = [
+            "Ocean",
+            "Romance",
+            "Sunset",
+            "Party",
+            "Fireplace",
+            "Cozy",
+            "Forest",
+            "Pastel colors",
+            "Wake-up",
+            "Bedtime",
+            "Warm white",
+            "Daylight",
+            "Cool white",
+            "Night light",
+            "Focus",
+            "Relax",
+            "True colors",
+            "TV time",
+            "Plantgrowth",
+            "Spring",
+            "Summer",
+            "Fall",
+            "Deep dive",
+            "Jungle",
+            "Mojito",
+            "Club",
+            "Christmas",
+            "Halloween",
+            "Candlelight",
+            "Golden white",
+            "Pulse",
+            "Steampunk",
+            "Diwali",
+            "White",
+            "Alarm",
+            "Snowy sky",
+        ];
+        for (index, name) in expected.iter().enumerate() {
+            let id = index as u32 + 1;
+            assert_eq!(scene_name(id), *name, "scene_name({id})");
+            assert_eq!(parse_scene(name, None).unwrap(), id, "parse_scene({name})");
+            assert_eq!(
+                parse_scene(&scene_key(name), None).unwrap(),
+                id,
+                "alias de {name}"
+            );
+        }
+        assert_eq!(scene_name(40), "Dim-to-warm");
+        assert_eq!(scene_name(1000), "Rhythm");
     }
 
     #[test]
@@ -1398,11 +2048,11 @@ mod tests {
         );
         assert_eq!(
             crate::exit_code(&parse_key_action("preset:10", 10).unwrap_err()),
-            4
+            2
         );
         assert_eq!(
             crate::exit_code(&parse_key_action("volume+", 10).unwrap_err()),
-            4
+            2
         );
         assert_eq!(preset_color(1), Some((255, 0, 0)));
         assert_eq!(preset_color(0), None);
@@ -1419,5 +2069,40 @@ mod tests {
         // La resolución de MAC vive en target/store; acá solo se valida que un
         // color con separadores no se confunda con una MAC.
         assert_eq!(crate::store::normalize_mac("255,0,0"), None);
+    }
+
+    #[test]
+    fn presets_match_plan() {
+        let expected = [
+            (0xFF, 0x00, 0x00),
+            (0xFF, 0x6A, 0x00),
+            (0xFF, 0xD0, 0x00),
+            (0x00, 0xC8, 0x53),
+            (0x00, 0xE5, 0xFF),
+            (0x00, 0x40, 0xFF),
+            (0x7C, 0x4D, 0xFF),
+            (0xFF, 0x00, 0xC8),
+            (0xFF, 0x4D, 0x6D),
+        ];
+        for (index, color) in expected.iter().enumerate() {
+            assert_eq!(preset_color(index as u8 + 1), Some(*color));
+        }
+    }
+
+    #[test]
+    fn finish_uses_plan_exit_codes() {
+        assert!(finish(2, 2, Vec::new()).is_ok());
+        assert_eq!(
+            crate::exit_code(&finish(0, 2, vec![coded(4, "timeout")]).unwrap_err()),
+            4
+        );
+        assert_eq!(
+            crate::exit_code(&finish(0, 2, vec![coded(1, "rechazo")]).unwrap_err()),
+            1
+        );
+        assert_eq!(
+            crate::exit_code(&finish(1, 2, vec![coded(4, "timeout")]).unwrap_err()),
+            5
+        );
     }
 }

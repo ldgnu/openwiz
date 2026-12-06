@@ -36,6 +36,13 @@ impl DiscoveredLight {
             .unwrap_or("")
     }
 
+    pub fn fw_version(&self) -> Option<&str> {
+        self.system
+            .as_ref()
+            .map(|system| system.fw_version.as_str())
+            .filter(|version| !version.is_empty())
+    }
+
     pub fn capabilities(&self) -> Capabilities {
         let rgb = self
             .system
@@ -64,6 +71,8 @@ pub struct DiscoverOptions {
     pub timeout: Duration,
     /// IPs conocidas que se prueban por unicast además del broadcast.
     pub probe_ips: Vec<Ipv4Addr>,
+    /// Si es true no se emiten avisos por stderr.
+    pub quiet: bool,
 }
 
 impl Default for DiscoverOptions {
@@ -72,6 +81,7 @@ impl Default for DiscoverOptions {
             subnet: None,
             timeout: DEFAULT_DISCOVERY_TIMEOUT,
             probe_ips: Vec::new(),
+            quiet: false,
         }
     }
 }
@@ -106,6 +116,7 @@ pub fn discover(options: &DiscoverOptions) -> Result<Vec<DiscoveredLight>> {
     let mut last_resend = started;
     let mut found: HashMap<String, DiscoveredLight> = HashMap::new();
     let mut buffer = vec![0_u8; 64 * 1024];
+    let mut warned_transient = false;
 
     while started.elapsed() < options.timeout {
         if last_resend.elapsed() >= Duration::from_millis(600) {
@@ -134,6 +145,12 @@ pub fn discover(options: &DiscoverOptions) -> Result<Vec<DiscoveredLight>> {
             }
             Ok((_, SocketAddr::V6(_))) => {}
             Err(error) if is_timeout(&error) => {}
+            Err(error) if is_transient(&error) => {
+                if !options.quiet && !warned_transient {
+                    eprintln!("openwiz: discovery ignoró un error transitorio: {error}");
+                    warned_transient = true;
+                }
+            }
             Err(error) => {
                 return Err(error).context("error leyendo respuestas de discovery");
             }
@@ -259,6 +276,16 @@ fn is_timeout(error: &io::Error) -> bool {
     )
 }
 
+fn is_transient(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,5 +384,16 @@ mod tests {
         assert!(capabilities.rgb);
         assert_eq!(capabilities.cct_range, Some([2200, 6500]));
         assert!(capabilities.dimmable);
+    }
+
+    #[test]
+    fn closed_probe_does_not_abort_discovery() {
+        let options = DiscoverOptions {
+            timeout: Duration::from_millis(50),
+            probe_ips: vec!["127.0.0.1".parse().unwrap()],
+            quiet: true,
+            ..Default::default()
+        };
+        assert!(discover(&options).is_ok());
     }
 }

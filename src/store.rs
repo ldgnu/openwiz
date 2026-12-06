@@ -4,7 +4,7 @@
 //! `lights.json`. Las escrituras son atómicas y dejan un backup `.bak`.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -21,6 +21,11 @@ use crate::coded;
 pub const DEFAULT_TARGET: &str = "all";
 pub const DEFAULT_BRIGHTNESS_STEP: u8 = 10;
 pub const MAX_NAME_CHARS: usize = 40;
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+fn default_schema_version() -> u32 {
+    CURRENT_SCHEMA_VERSION
+}
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -32,16 +37,30 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// Respeta `XDG_CONFIG_HOME` y `XDG_CACHE_HOME`; si no están definidos usa
-    /// los directorios estándar de `dirs`.
-    pub fn from_env() -> Self {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let config_root = xdg_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
-        let cache_root = xdg_dir("XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache"));
-        Self {
+    /// Respeta `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` y `HOME`. Si no hay una
+    /// base segura no inventa `.`; devuelve un error claro.
+    pub fn from_env() -> Result<Self> {
+        let home = home_dir_from_env();
+        let config_root = xdg_dir("XDG_CONFIG_HOME")
+            .or_else(|| home.as_ref().map(|home| home.join(".config")))
+            .ok_or_else(|| {
+                coded(
+                    1,
+                    "no pude determinar el directorio de configuración: definí HOME o XDG_CONFIG_HOME",
+                )
+            })?;
+        let cache_root = xdg_dir("XDG_CACHE_HOME")
+            .or_else(|| home.as_ref().map(|home| home.join(".cache")))
+            .ok_or_else(|| {
+                coded(
+                    1,
+                    "no pude determinar el directorio de caché: definí HOME o XDG_CACHE_HOME",
+                )
+            })?;
+        Ok(Self {
             config_dir: config_root.join("openwiz"),
             cache_dir: cache_root.join("openwiz"),
-        }
+        })
     }
 
     pub fn new(config_dir: PathBuf, cache_dir: PathBuf) -> Self {
@@ -69,6 +88,11 @@ fn xdg_dir(variable: &str) -> Option<PathBuf> {
     let path = PathBuf::from(value);
     // El estándar XDG exige rutas absolutas; ignoramos valores relativos.
     path.is_absolute().then_some(path)
+}
+
+fn home_dir_from_env() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    home.is_absolute().then_some(home)
 }
 
 /// Capacidades conocidas de una luz.
@@ -139,6 +163,13 @@ pub struct Light {
     pub hidden: bool,
     pub last_ip: Option<String>,
     pub capabilities: Capabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fw_version: Option<String>,
+    /// Campos que este binario todavía no conoce; se preservan al guardar.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
     /// Unix epoch en segundos.
     pub added_at: u64,
 }
@@ -183,24 +214,45 @@ impl Default for AlertDefaults {
 }
 
 /// Contenido de `config.toml`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub settings: Settings,
+    /// Secciones que este binario todavía no conoce (`[network]`, `[ui]`, ...).
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, toml::Value>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            settings: Settings::default(),
+            extra: BTreeMap::new(),
+        }
+    }
 }
 
 /// Contenido de `lights.json`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LightsFile {
-    pub version: u32,
+    #[serde(default = "default_schema_version", alias = "version")]
+    pub schema_version: u32,
+    #[serde(default)]
     pub lights: Vec<Light>,
+    /// Campos raíz desconocidos; se preservan al guardar.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 impl Default for LightsFile {
     fn default() -> Self {
         Self {
-            version: 1,
+            schema_version: CURRENT_SCHEMA_VERSION,
             lights: Vec::new(),
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -222,35 +274,102 @@ pub struct Store {
 
 impl Store {
     pub fn load() -> Result<Self> {
-        Self::load_from(Paths::from_env())
+        Self::load_from(Paths::from_env()?)
     }
 
     pub fn load_from(paths: Paths) -> Result<Self> {
         let config = match read_optional(&paths.config_file())? {
             Some(bytes) => {
                 let text = String::from_utf8(bytes).context("config.toml no es UTF-8 válido")?;
-                toml::from_str(&text).context("no pude interpretar config.toml")?
+                let mut config: Config =
+                    toml::from_str(&text).context("no pude interpretar config.toml")?;
+                if config.schema_version > CURRENT_SCHEMA_VERSION {
+                    return Err(coded(
+                        1,
+                        format!(
+                            "{}: schema_version {} no soportada (máximo {})",
+                            paths.config_file().display(),
+                            config.schema_version,
+                            CURRENT_SCHEMA_VERSION
+                        ),
+                    ));
+                }
+                if config.schema_version == 0 {
+                    config.schema_version = CURRENT_SCHEMA_VERSION;
+                }
+                config
             }
             None => Config::default(),
         };
 
+        let mut original_lights = None;
+        let mut file_mtime = None;
         let mut needs_save = false;
         let lights = match read_optional(&paths.lights_file())? {
             Some(bytes) => {
+                original_lights = Some(bytes.clone());
+                file_mtime = fs::metadata(paths.lights_file())
+                    .and_then(|metadata| metadata.modified())
+                    .ok()
+                    .and_then(system_time_to_unix);
                 let raw: Value =
                     serde_json::from_slice(&bytes).context("no pude interpretar lights.json")?;
+
+                let root_version = raw
+                    .as_object()
+                    .and_then(|object| {
+                        object
+                            .get("schema_version")
+                            .or_else(|| object.get("version"))
+                    })
+                    .and_then(Value::as_u64);
+                if let Some(version) = root_version
+                    && version > u64::from(CURRENT_SCHEMA_VERSION)
+                {
+                    return Err(coded(
+                        1,
+                        format!(
+                            "{}: schema_version {version} no soportada (máximo {CURRENT_SCHEMA_VERSION})",
+                            paths.lights_file().display()
+                        ),
+                    ));
+                }
+                let legacy_version = raw.as_object().is_some_and(|object| {
+                    object.contains_key("version") && !object.contains_key("schema_version")
+                });
                 let legacy_cct = contains_key(&raw, "cct_min") || contains_key(&raw, "cct_max");
-                let file = match serde_json::from_value::<LightsRepr>(raw) {
+
+                let mut file = match serde_json::from_value::<LightsRepr>(raw) {
                     Ok(LightsRepr::Wrapped(file)) => file,
                     Ok(LightsRepr::Bare(lights)) => {
                         needs_save = true;
-                        LightsFile { version: 1, lights }
+                        LightsFile {
+                            schema_version: CURRENT_SCHEMA_VERSION,
+                            lights,
+                            extra: BTreeMap::new(),
+                        }
                     }
                     Err(error) => {
                         return Err(error).context("no pude interpretar lights.json");
                     }
                 };
-                needs_save |= legacy_cct;
+                if file.schema_version == 0 {
+                    file.schema_version = CURRENT_SCHEMA_VERSION;
+                    needs_save = true;
+                }
+                if file.schema_version > CURRENT_SCHEMA_VERSION {
+                    return Err(coded(
+                        1,
+                        format!(
+                            "{}: schema_version {} no soportada (máximo {})",
+                            paths.lights_file().display(),
+                            file.schema_version,
+                            CURRENT_SCHEMA_VERSION
+                        ),
+                    ));
+                }
+                validate_light_macs(&file, &paths.lights_file())?;
+                needs_save |= legacy_version || legacy_cct;
                 file
             }
             None => LightsFile::default(),
@@ -262,19 +381,24 @@ impl Store {
             config,
             lights,
         };
-        store.migrate();
+        store.migrate(file_mtime, now_unix());
         if before != store.lights {
             needs_save = true;
         }
-        if needs_save && store.paths.lights_file().exists() {
-            // Migración en disco: deja backup y escribe con rename atómico.
+        if needs_save {
+            if let Some(bytes) = original_lights {
+                write_timestamp_backup(&store.paths.lights_file(), &bytes)?;
+            }
             store.save_lights()?;
         }
         Ok(store)
     }
 
     /// Completa campos faltantes de configuraciones viejas.
-    pub fn migrate(&mut self) {
+    pub fn migrate(&mut self, file_mtime: Option<u64>, now: u64) {
+        if self.config.schema_version == 0 {
+            self.config.schema_version = CURRENT_SCHEMA_VERSION;
+        }
         self.config.settings.target = self.config.settings.target.trim().to_string();
         if self.config.settings.target.is_empty() {
             self.config.settings.target = DEFAULT_TARGET.to_string();
@@ -282,12 +406,24 @@ impl Store {
         if self.config.settings.hotkey_brightness_step == 0 {
             self.config.settings.hotkey_brightness_step = DEFAULT_BRIGHTNESS_STEP;
         }
+        self.lights.schema_version = CURRENT_SCHEMA_VERSION;
 
-        let mut used_ids = HashSet::new();
-        for (index, light) in self.lights.lights.iter_mut().enumerate() {
-            if let Some(mac) = normalize_mac(&light.mac) {
-                light.mac = mac;
+        // Primero deduplicamos MACs; conservamos la primera aparición.
+        let mut seen_macs = HashSet::new();
+        let mut deduped = Vec::new();
+        for mut light in std::mem::take(&mut self.lights.lights) {
+            let Some(mac) = normalize_mac(&light.mac) else {
+                // load_from valida antes; esto es una red de seguridad.
+                continue;
+            };
+            if !seen_macs.insert(mac.clone()) {
+                eprintln!(
+                    "openwiz: lights.json: MAC duplicada {} en «{}»; se descarta esta entrada",
+                    mac, light.name
+                );
+                continue;
             }
+            light.mac = mac;
             light.name = light.name.trim().to_string();
             light.room = light.room.trim().to_string();
             light.group = light
@@ -296,28 +432,76 @@ impl Store {
                 .map(str::trim)
                 .filter(|group| !group.is_empty())
                 .map(str::to_string);
+            light.model = light
+                .model
+                .map(|model| model.trim().to_string())
+                .filter(|model| !model.is_empty());
+            light.fw_version = light
+                .fw_version
+                .map(|version| version.trim().to_string())
+                .filter(|version| !version.is_empty());
+            deduped.push(light);
+        }
 
+        let mut used_names = HashSet::new();
+        let mut used_ids = HashSet::new();
+        let mut lights = Vec::with_capacity(deduped.len());
+        for (index, mut light) in deduped.into_iter().enumerate() {
             if light.name.is_empty() {
                 light.name = format!("WiZ {}", short_mac(&light.mac));
             }
+            light.name = unique_migration_name(&light.name, &mut used_names);
 
-            if light.id.trim().is_empty() {
-                let base = slugify(&light.name);
-                let base = if base.is_empty() {
-                    format!("luz-{}", index + 1)
-                } else {
-                    base
-                };
-                light.id = unique_id(&base, &used_ids);
-            } else if used_ids.contains(&light.id) || slugify(&light.id).is_empty() {
-                light.id = unique_id(&slugify(&light.id), &used_ids);
-            }
+            let base_id = if is_valid_id(&light.id) {
+                light.id.clone()
+            } else {
+                slugify(&light.id)
+            };
+            let base_id = if base_id.is_empty() {
+                slugify(&light.name)
+            } else {
+                base_id
+            };
+            let base_id = if base_id.is_empty() {
+                "luz".to_string()
+            } else {
+                base_id
+            };
+            light.id = unique_id(&base_id, &used_ids);
             used_ids.insert(light.id.clone());
 
             if light.order == 0 {
-                light.order = (index + 1) as u32;
+                light.order = ((index + 1) * 10) as u32;
+            }
+            if light.added_at == 0 {
+                light.added_at = file_mtime.unwrap_or(now);
+            }
+            lights.push(light);
+        }
+
+        lights.sort_by(|left, right| {
+            left.order
+                .cmp(&right.order)
+                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+        });
+
+        // M9: una IP solo puede pertenecer a una luz. Como ya está ordenado por
+        // `order`, la primera aparición es la que conserva la IP.
+        let mut seen_ips = HashSet::new();
+        for light in &mut lights {
+            if let Some(ip) = light.last_ip.take() {
+                if seen_ips.insert(ip.clone()) {
+                    light.last_ip = Some(ip);
+                } else {
+                    eprintln!(
+                        "openwiz: lights.json: IP duplicada {ip} en «{}»; se quita de esta luz",
+                        light.name
+                    );
+                }
             }
         }
+
+        self.lights.lights = lights;
     }
 
     pub fn save_config(&self) -> Result<()> {
@@ -328,8 +512,14 @@ impl Store {
     }
 
     pub fn save_lights(&self) -> Result<()> {
+        let mut file = self.lights.clone();
+        file.lights.sort_by(|left, right| {
+            left.order
+                .cmp(&right.order)
+                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+        });
         let mut bytes =
-            serde_json::to_vec_pretty(&self.lights).context("no pude serializar lights.json")?;
+            serde_json::to_vec_pretty(&file).context("no pude serializar lights.json")?;
         bytes.push(b'\n');
         atomic_write(&self.paths.lights_file(), &bytes).context("no pude guardar lights.json")
     }
@@ -341,7 +531,7 @@ impl Store {
             .map(|light| light.order)
             .max()
             .unwrap_or(0)
-            + 1
+            .saturating_add(10)
     }
 
     pub fn find_by_mac(&self, mac: &str) -> Option<usize> {
@@ -385,22 +575,73 @@ impl Store {
     }
 }
 
-/// MAC canónica: 12 caracteres hex en minúsculas.
+/// MAC canónica: 12 caracteres hex en minúsculas, con separadores `:` o `-`
+/// opcionales. Cualquier otro carácter invalida la entrada.
 pub fn normalize_mac(input: &str) -> Option<String> {
-    let mac: String = input
-        .chars()
-        .filter(|character| character.is_ascii_hexdigit())
-        .map(|character| character.to_ascii_lowercase())
-        .collect();
+    let mut mac = String::with_capacity(12);
+    for character in input.chars() {
+        if character.is_ascii_hexdigit() {
+            mac.push(character.to_ascii_lowercase());
+        } else if character != ':' && character != '-' {
+            return None;
+        }
+    }
     (mac.len() == 12).then_some(mac)
 }
 
 fn short_mac(mac: &str) -> &str {
-    if mac.len() >= 4 {
-        &mac[mac.len() - 4..]
+    if mac.len() == 12 {
+        mac.get(8..).unwrap_or("????")
     } else {
         "????"
     }
+}
+
+fn validate_light_macs(file: &LightsFile, path: &Path) -> Result<()> {
+    for (index, light) in file.lights.iter().enumerate() {
+        if normalize_mac(&light.mac).is_none() {
+            return Err(coded(
+                1,
+                format!(
+                    "{}: entrada {} tiene una MAC inválida «{}» (se esperan 12 hex)",
+                    path.display(),
+                    index + 1,
+                    light.mac
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn unique_migration_name(name: &str, used: &mut HashSet<String>) -> String {
+    let base = truncate_chars(name.trim(), MAX_NAME_CHARS);
+    let base = if base.is_empty() {
+        "WiZ".to_string()
+    } else {
+        base
+    };
+    let mut candidate = base.clone();
+    let mut suffix = 2;
+    while used.contains(&candidate.to_lowercase()) {
+        let suffix_text = format!(" ({suffix})");
+        let keep = MAX_NAME_CHARS.saturating_sub(suffix_text.chars().count());
+        candidate = format!("{}{}", truncate_chars(&base, keep), suffix_text);
+        suffix += 1;
+    }
+    used.insert(candidate.to_lowercase());
+    candidate
+}
+
+fn is_valid_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    match chars.next() {
+        Some(character) if character.is_ascii_lowercase() || character.is_ascii_digit() => {}
+        _ => return false,
+    }
+    chars.all(|character| {
+        character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+    })
 }
 
 /// Slug ASCII estable para ids.
@@ -541,6 +782,19 @@ pub fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// `<archivo>.bak.<unix>`, copia previa a una migración.
+pub fn timestamp_backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".bak.{}", now_unix()));
+    PathBuf::from(name)
+}
+
+fn write_timestamp_backup(path: &Path, bytes: &[u8]) -> Result<()> {
+    let backup = timestamp_backup_path(path);
+    fs::write(&backup, bytes)
+        .with_context(|| format!("no pude crear el backup {}", backup.display()))
+}
+
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -564,6 +818,12 @@ pub fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
+}
+
+fn system_time_to_unix(time: SystemTime) -> Option<u64> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_secs())
 }
 
 #[cfg(test)]
@@ -709,15 +969,16 @@ mod tests {
         let light = &store.lights.lights[0];
         assert_eq!(light.id, "vieja");
         assert_eq!(light.mac, "a8bb50fa61f0");
-        assert_eq!(light.order, 1);
+        assert_eq!(light.order, 10);
         assert!(!light.hidden);
         assert!(!light.capabilities.rgb);
         assert!(light.capabilities.dimmable);
         let disk = fs::read_to_string(paths.lights_file()).unwrap();
         assert!(
-            disk.contains("\"version\""),
+            disk.contains("\"schema_version\""),
             "el array se migra a objeto: {disk}"
         );
+        assert!(!disk.contains("\"version\":"));
         assert!(backup_path(&paths.lights_file()).exists());
         cleanup(&paths);
     }
@@ -787,6 +1048,29 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_ips_keep_the_lowest_order() {
+        let paths = temp_paths();
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(
+            paths.lights_file(),
+            br#"{"schema_version":1,"lights":[
+                {"id":"alto","name":"Alto","mac":"a8bb50fa61f0","order":20,"last_ip":"192.0.2.10"},
+                {"id":"bajo","name":"Bajo","mac":"a8bb50fa61f1","order":10,"last_ip":"192.0.2.10"}
+            ]}"#,
+        )
+        .unwrap();
+        let store = Store::load_from(paths.clone()).unwrap();
+        assert_eq!(store.lights.lights[0].id, "bajo");
+        assert_eq!(
+            store.lights.lights[0].last_ip.as_deref(),
+            Some("192.0.2.10")
+        );
+        assert_eq!(store.lights.lights[1].id, "alto");
+        assert_eq!(store.lights.lights[1].last_ip, None);
+        cleanup(&paths);
+    }
+
+    #[test]
     fn rejects_duplicate_mac() {
         let paths = temp_paths();
         let mut store = Store::load_from(paths.clone()).unwrap();
@@ -795,6 +1079,192 @@ mod tests {
             .add_light(temp_light("Otra", "A8:BB:50:FA:61:F0"))
             .unwrap_err();
         assert_eq!(crate::exit_code(&error), 1);
+        cleanup(&paths);
+    }
+
+    #[test]
+    fn invalid_mac_is_a_controlled_error_without_writes() {
+        let paths = temp_paths();
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let original = r#"{"lights":[{"mac":"😀ab","name":""}]}"#;
+        fs::write(paths.lights_file(), original).unwrap();
+
+        let error = Store::load_from(paths.clone()).unwrap_err();
+        assert_eq!(crate::exit_code(&error), 1);
+        let message = error.to_string();
+        assert!(message.contains("MAC inválida"), "{message}");
+        assert!(message.contains("lights.json"), "{message}");
+
+        assert_eq!(fs::read(paths.lights_file()).unwrap(), original.as_bytes());
+        let backups: Vec<_> = fs::read_dir(&paths.config_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains(".bak"))
+            .collect();
+        assert!(backups.is_empty(), "no debía escribir backups: {backups:?}");
+        cleanup(&paths);
+    }
+
+    #[test]
+    fn short_mac_is_safe_for_multibyte_input() {
+        assert_eq!(short_mac("a8bb50fa61f0"), "61f0");
+        assert_eq!(short_mac("😀ab"), "????");
+        assert_eq!(short_mac(""), "????");
+    }
+
+    #[test]
+    fn empty_name_with_valid_mac_gets_default_name() {
+        let paths = temp_paths();
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(
+            paths.lights_file(),
+            br#"{"version":1,"lights":[{"mac":"a8bb50fa61f0","name":""}]}"#,
+        )
+        .unwrap();
+
+        let store = Store::load_from(paths.clone()).unwrap();
+        assert_eq!(store.lights.lights[0].name, "WiZ 61f0");
+        cleanup(&paths);
+    }
+
+    #[test]
+    fn schema_versions_are_migrated_and_forward_checked() {
+        let paths = temp_paths();
+        fs::create_dir_all(&paths.config_dir).unwrap();
+
+        // `version` viejo -> `schema_version`.
+        fs::write(paths.lights_file(), br#"{"version":1,"lights":[]}"#).unwrap();
+        let store = Store::load_from(paths.clone()).unwrap();
+        assert_eq!(store.lights.schema_version, CURRENT_SCHEMA_VERSION);
+        let disk = fs::read_to_string(paths.lights_file()).unwrap();
+        assert!(disk.contains("\"schema_version\""), "{disk}");
+        assert!(!disk.contains("\"version\":"), "{disk}");
+
+        // Versión futura: error sin escribir.
+        let future = br#"{"schema_version":2,"lights":[]}"#;
+        fs::write(paths.lights_file(), future).unwrap();
+        let error = Store::load_from(paths.clone()).unwrap_err();
+        assert_eq!(crate::exit_code(&error), 1);
+        assert!(error.to_string().contains("schema_version 2"));
+        assert_eq!(fs::read(paths.lights_file()).unwrap(), future);
+
+        // Config con versión futura: error sin escribir.
+        let config = b"schema_version = 2\n\n[settings]\ntarget = \"all\"\n";
+        fs::write(paths.config_file(), config).unwrap();
+        fs::write(paths.lights_file(), br#"{"schema_version":1,"lights":[]}"#).unwrap();
+        let error = Store::load_from(paths.clone()).unwrap_err();
+        assert_eq!(crate::exit_code(&error), 1);
+        assert!(error.to_string().contains("config.toml"));
+        assert_eq!(fs::read(paths.config_file()).unwrap(), config);
+
+        cleanup(&paths);
+    }
+
+    #[test]
+    fn unknown_fields_survive_save() {
+        let paths = temp_paths();
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(
+            paths.lights_file(),
+            br#"{
+                "version": 1,
+                "sync": {"enabled": true},
+                "lights": [{
+                    "id": "sala",
+                    "name": "Sala",
+                    "mac": "a8bb50fa61f0",
+                    "favorite": true,
+                    "custom": {"x": 1}
+                }]
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            paths.config_file(),
+            "schema_version = 1\n\n[settings]\ntarget = \"all\"\n\n[network]\nssid = \"casa\"\n\n[ui]\ntheme = \"dark\"\n",
+        )
+        .unwrap();
+
+        let store = Store::load_from(paths.clone()).unwrap();
+        store.save_lights().unwrap();
+        store.save_config().unwrap();
+
+        let lights: Value =
+            serde_json::from_slice(&fs::read(paths.lights_file()).unwrap()).unwrap();
+        assert_eq!(lights["sync"]["enabled"], Value::Bool(true));
+        assert_eq!(lights["lights"][0]["favorite"], Value::Bool(true));
+        assert_eq!(lights["lights"][0]["custom"]["x"], Value::from(1));
+
+        let config: toml::Value =
+            toml::from_str(&fs::read_to_string(paths.config_file()).unwrap()).unwrap();
+        assert_eq!(config["network"]["ssid"].as_str(), Some("casa"));
+        assert_eq!(config["ui"]["theme"].as_str(), Some("dark"));
+        assert_eq!(config["schema_version"].as_integer(), Some(1));
+        cleanup(&paths);
+    }
+
+    #[test]
+    fn missing_config_schema_is_persisted_on_next_save() {
+        let paths = temp_paths();
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(paths.config_file(), "[settings]\ntarget = \"all\"\n").unwrap();
+
+        let store = Store::load_from(paths.clone()).unwrap();
+        assert_eq!(store.config.schema_version, CURRENT_SCHEMA_VERSION);
+        store.save_config().unwrap();
+        let config: toml::Value =
+            toml::from_str(&fs::read_to_string(paths.config_file()).unwrap()).unwrap();
+        assert_eq!(
+            config["schema_version"].as_integer(),
+            Some(i64::from(CURRENT_SCHEMA_VERSION))
+        );
+        cleanup(&paths);
+    }
+
+    #[test]
+    fn full_migration_dedupes_names_macs_and_ids() {
+        let paths = temp_paths();
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let original = br#"{"version":1,"lights":[
+            {"id":"Bad_ID!","name":"Sala","mac":"a8bb50fa61f0","order":0,"added_at":0,"favorite":true},
+            {"id":"Bad_ID!","name":"SALA","mac":"a8bb50fa61f0","order":0,"added_at":0},
+            {"id":"nodo","name":"Sala","mac":"a8bb50fa61f1","order":0,"added_at":0},
+            {"id":"OK-id","name":"Otra","mac":"a8bb50fa61f2","order":50,"added_at":5}
+        ]}"#;
+        fs::write(paths.lights_file(), original).unwrap();
+
+        let store = Store::load_from(paths.clone()).unwrap();
+        assert_eq!(store.lights.lights.len(), 3);
+        assert_eq!(store.lights.lights[0].name, "Sala");
+        assert_eq!(store.lights.lights[0].id, "bad-id");
+        assert_eq!(store.lights.lights[0].order, 10);
+        assert!(store.lights.lights[0].added_at > 0);
+        assert_eq!(store.lights.lights[1].name, "Sala (2)");
+        assert_eq!(store.lights.lights[1].id, "nodo");
+        assert_eq!(store.lights.lights[1].order, 20);
+        assert_eq!(store.lights.lights[2].name, "Otra");
+        assert_eq!(store.lights.lights[2].id, "ok-id");
+        assert_eq!(store.lights.lights[2].order, 50);
+        assert_eq!(store.lights.lights[2].added_at, 5);
+        assert_eq!(store.next_order(), 60);
+
+        let disk: Value = serde_json::from_slice(&fs::read(paths.lights_file()).unwrap()).unwrap();
+        assert_eq!(disk["schema_version"], Value::from(1));
+        assert_eq!(disk["lights"].as_array().unwrap().len(), 3);
+        assert_eq!(disk["lights"][0]["favorite"], Value::Bool(true));
+
+        let timestamp_backups: Vec<_> = fs::read_dir(&paths.config_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("lights.json.bak.")
+            })
+            .collect();
+        assert_eq!(timestamp_backups.len(), 1);
+        assert_eq!(fs::read(timestamp_backups[0].path()).unwrap(), original);
         cleanup(&paths);
     }
 }

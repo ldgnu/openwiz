@@ -15,26 +15,73 @@ pub enum Target {
     Light(usize),
 }
 
-/// Busca una luz por id, nombre (case-insensitive) o MAC.
+/// Busca una luz en cascada estricta: id > nombre > MAC.
+///
+/// `all` y `group:<g>` son palabras reservadas de [`parse_ref`], no de esta
+/// función; si llegan acá se devuelve un error 2 explicativo.
 pub fn resolve_light(lights: &[Light], reference: &str) -> Result<usize> {
     let reference = reference.trim();
-    let mac = normalize_mac(reference);
-    let matches: Vec<usize> = lights
+    if reference.eq_ignore_ascii_case("all") {
+        return Err(coded(
+            2,
+            "«all» es un target, no una luz; usá `target all` o pasá una luz concreta",
+        ));
+    }
+    if reference
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("group:"))
+    {
+        return Err(coded(
+            2,
+            format!("«{reference}» es un target de grupo, no una luz"),
+        ));
+    }
+
+    let id_matches: Vec<usize> = lights
         .iter()
         .enumerate()
-        .filter(|(_, light)| {
-            light.id.eq_ignore_ascii_case(reference)
-                || light.name.eq_ignore_ascii_case(reference)
-                || mac.as_ref().is_some_and(|mac| light.mac == *mac)
-        })
+        .filter(|(_, light)| light.id.eq_ignore_ascii_case(reference))
         .map(|(index, _)| index)
         .collect();
+    if !id_matches.is_empty() {
+        return single_match(lights, id_matches, reference, "id");
+    }
 
+    let name_matches: Vec<usize> = lights
+        .iter()
+        .enumerate()
+        .filter(|(_, light)| eq_ignore_case_unicode(&light.name, reference))
+        .map(|(index, _)| index)
+        .collect();
+    if !name_matches.is_empty() {
+        return single_match(lights, name_matches, reference, "nombre");
+    }
+
+    if let Some(mac) = normalize_mac(reference) {
+        let mac_matches: Vec<usize> = lights
+            .iter()
+            .enumerate()
+            .filter(|(_, light)| light.mac == mac)
+            .map(|(index, _)| index)
+            .collect();
+        if !mac_matches.is_empty() {
+            return single_match(lights, mac_matches, reference, "MAC");
+        }
+    }
+
+    Err(coded(
+        2,
+        format!("no encontré ninguna luz que coincida con «{reference}»"),
+    ))
+}
+
+fn single_match(
+    lights: &[Light],
+    matches: Vec<usize>,
+    reference: &str,
+    criterion: &str,
+) -> Result<usize> {
     match matches.as_slice() {
-        [] => Err(coded(
-            2,
-            format!("no encontré ninguna luz que coincida con «{reference}»"),
-        )),
         [index] => Ok(*index),
         _ => {
             let names = matches
@@ -44,10 +91,14 @@ pub fn resolve_light(lights: &[Light], reference: &str) -> Result<usize> {
                 .join(", ");
             Err(coded(
                 2,
-                format!("la referencia «{reference}» es ambigua: {names}"),
+                format!("la referencia «{reference}» es ambigua por {criterion}: {names}"),
             ))
         }
     }
+}
+
+fn eq_ignore_case_unicode(left: &str, right: &str) -> bool {
+    left.to_lowercase() == right.to_lowercase()
 }
 
 /// Interpreta `all`, `group:<g>` o una referencia normal.
@@ -90,8 +141,20 @@ pub fn group_exists(lights: &[Light], group: &str) -> bool {
 }
 
 /// Target activo a partir del string guardado en settings.
-pub fn active_target(lights: &[Light], configured: &str) -> Result<Target> {
-    parse_ref(lights, configured)
+///
+/// Si el target persistido no resuelve (id inexistente, grupo vacío o sin
+/// luces), cae a `all` y avisa una vez por stderr. No es un error de comando.
+pub fn active_target(lights: &[Light], configured: &str) -> Target {
+    match parse_valid_target(lights, configured) {
+        Ok(target) => target,
+        Err(_) => {
+            eprintln!(
+                "openwiz: target «{}» no existe; usando all",
+                configured.trim()
+            );
+            Target::All
+        }
+    }
 }
 
 /// Índices sobre los que actúa un target. `all` y los grupos omiten las luces
@@ -161,17 +224,48 @@ mod tests {
     }
 
     #[test]
+    fn id_wins_over_name() {
+        let lights = vec![
+            Light {
+                id: "sala".to_string(),
+                ..light("Foco", "a8bb50fa61f0")
+            },
+            Light {
+                id: "foco-sala".to_string(),
+                ..light("Sala", "a8bb50fa61f1")
+            },
+        ];
+        assert_eq!(resolve_light(&lights, "sala").unwrap(), 0);
+    }
+
+    #[test]
     fn missing_reference_is_exit_2() {
         let error = resolve_light(&lights(), "nope").unwrap_err();
         assert_eq!(crate::exit_code(&error), 2);
     }
 
     #[test]
+    fn reserved_words_are_not_lights() {
+        let lights = lights();
+        assert_eq!(
+            crate::exit_code(&resolve_light(&lights, "all").unwrap_err()),
+            2
+        );
+        assert_eq!(
+            crate::exit_code(&resolve_light(&lights, "group:sala").unwrap_err()),
+            2
+        );
+    }
+
+    #[test]
     fn ambiguous_reference_is_exit_2() {
         let lights = vec![
-            light("Sala", "a8bb50fa61f0"),
             Light {
-                id: "sala-2".to_string(),
+                id: "uno".to_string(),
+                ..light("Sala", "a8bb50fa61f0")
+            },
+            Light {
+                id: "dos".to_string(),
                 ..light("Sala", "a8bb50fa61f1")
             },
         ];
@@ -212,6 +306,13 @@ mod tests {
     #[test]
     fn active_target_can_be_an_id() {
         let lights = lights();
-        assert_eq!(active_target(&lights, "cocina").unwrap(), Target::Light(2));
+        assert_eq!(active_target(&lights, "cocina"), Target::Light(2));
+    }
+
+    #[test]
+    fn invalid_active_target_falls_back_to_all() {
+        let lights = lights();
+        assert_eq!(active_target(&lights, "fantasma"), Target::All);
+        assert_eq!(active_target(&lights, "group:nope"), Target::All);
     }
 }

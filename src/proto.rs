@@ -46,7 +46,7 @@ impl ProtoError {
     /// Código de salida sugerido para la CLI.
     pub fn exit_code(&self) -> i32 {
         match self {
-            Self::Timeout { .. } | Self::Unreachable { .. } => 3,
+            Self::Timeout { .. } | Self::Unreachable { .. } => 4,
             Self::Protocol { .. } | Self::Api { .. } | Self::Rejected { .. } => 1,
         }
     }
@@ -354,6 +354,19 @@ impl UdpClient {
                 message: "success=false".to_string(),
             })
         }
+    }
+
+    /// `setPilot` con un único intento de envío.
+    ///
+    /// Es obligatorio para mutaciones relativas o de estado: si se pierde la
+    /// respuesta no se puede distinguir si la orden se aplicó, así que nunca se
+    /// debe reenviar automáticamente.
+    pub fn set_pilot_once(&self, params: &SetPilotParams) -> Result<(), ProtoError> {
+        let once = Self {
+            retries: 0,
+            ..self.clone()
+        };
+        once.set_pilot(params)
     }
 }
 
