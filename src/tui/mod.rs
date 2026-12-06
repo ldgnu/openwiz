@@ -15,6 +15,7 @@ use std::{
 
 use anyhow::Result;
 use crossterm::{
+    cursor,
     event::{self, Event as CrosstermEvent, KeyEventKind},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -87,33 +88,60 @@ pub fn run(store: &mut Store) -> Result<()> {
     Ok(())
 }
 
+struct TerminalGuard {
+    active: bool,
+}
+
+impl TerminalGuard {
+    fn new() -> Self {
+        Self { active: true }
+    }
+
+    fn restore(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        restore_terminal();
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
+}
+
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        previous(info);
+    }));
+}
+
 fn run_terminal(
     app: &mut App,
     engine: &Engine,
     events: &Receiver<Event>,
     store: &mut Store,
 ) -> Result<()> {
+    install_panic_hook();
+    let mut guard = TerminalGuard::new();
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    if let Err(error) = execute!(stdout, EnterAlternateScreen) {
-        let _ = disable_raw_mode();
-        return Err(error.into());
-    }
+    execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
-    let mut terminal = match Terminal::new(backend) {
-        Ok(terminal) => terminal,
-        Err(error) => {
-            let _ = disable_raw_mode();
-            return Err(error.into());
-        }
-    };
+    let mut terminal = Terminal::new(backend)?;
     let _ = terminal.clear();
 
     let result = ui_loop(&mut terminal, app, engine, events, store);
-
-    let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
-    let _ = terminal.show_cursor();
+    guard.restore();
     result
 }
 

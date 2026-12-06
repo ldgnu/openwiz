@@ -29,6 +29,7 @@ Variables equivalentes a los flags:
 | `NO_SUDO`     | `1` prohíbe usar sudo.                                        |
 | `WITH_SWAY`   | `1` ejecuta `install-sway.sh` al final.                       |
 | `NO_COLOR`    | Cualquier valor no vacío desactiva colores.                   |
+| `OPENWIZ_INSECURE` | `1` permite instalar el tarball sin checksum verificable. Es inseguro. |
 
 Comportamiento:
 
@@ -37,8 +38,10 @@ Comportamiento:
 - Por defecto descarga
   `https://github.com/ldgnu/openwiz/releases/latest/download/openwiz_linux_<arch>.tar.gz`.
   Si falla y hay un checkout con `Cargo.toml`, compila desde fuente.
-- Si el release publica `SHA256SUMS`, verifica el tarball. Si no existe, avisa
-  y continúa.
+- La instalación desde release exige `SHA256SUMS` verificable. Si falta o no
+  se puede verificar, el instalador compila desde fuente cuando hay un checkout
+  con `Cargo.toml`; si no lo hay, falla con código 1. `OPENWIZ_INSECURE=1`
+  permite saltar la verificación a sabiendas.
 - Instala:
   - `$PREFIX/bin/openwiz`
   - `$PREFIX/bin/openwiz-bg.sh`

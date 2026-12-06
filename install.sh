@@ -3,6 +3,9 @@
 #
 # Por defecto descarga el tarball del último release de GitHub; si no puede
 # (o si FROM_SOURCE=1), compila desde el checkout con cargo --locked.
+# La descarga exige verificar SHA256SUMS; si no hay checksum verificable y hay
+# checkout, compila desde fuente. OPENWIZ_INSECURE=1 permite saltar la
+# verificación a sabiendas (inseguro).
 # No instala servicios ni toca la configuración de Sway salvo WITH_SWAY=1.
 set -eu
 
@@ -10,6 +13,7 @@ REPO="${OPENWIZ_REPO:-ldgnu/openwiz}"
 ASSET_PREFIX="openwiz_linux"
 VERSION="${VERSION:-latest}"
 FROM_SOURCE="${FROM_SOURCE:-0}"
+OPENWIZ_INSECURE="${OPENWIZ_INSECURE:-0}"
 NO_SUDO="${NO_SUDO:-0}"
 WITH_SWAY="${WITH_SWAY:-0}"
 NO_COLOR="${NO_COLOR:-}"
@@ -75,7 +79,10 @@ Opciones:
   -h, --help        Mostrar esta ayuda.
 
 Variables equivalentes: VERSION, PREFIX, FROM_SOURCE, NO_SUDO, WITH_SWAY,
-NO_COLOR.
+NO_COLOR, OPENWIZ_INSECURE.
+
+OPENWIZ_INSECURE=1 permite instalar un tarball sin SHA256SUMS verificable.
+Es inseguro y sólo debería usarse de forma consciente.
 
 Ejemplos:
   sh install.sh
@@ -153,6 +160,7 @@ while [ $# -gt 0 ]; do
 done
 
 FROM_SOURCE=$(normalize_bool "$FROM_SOURCE")
+OPENWIZ_INSECURE=$(normalize_bool "$OPENWIZ_INSECURE")
 NO_SUDO=$(normalize_bool "$NO_SUDO")
 WITH_SWAY=$(normalize_bool "$WITH_SWAY")
 
@@ -285,14 +293,14 @@ verify_checksum() {
     _file=$3
 
     if [ ! -s "$_sums" ]; then
-        warn "no hay SHA256SUMS utilizable; no verifico el tarball"
-        return 0
+        warn "no hay SHA256SUMS utilizable"
+        return 1
     fi
 
     _expected=$(awk -v a="$_asset" '$2 == a || $2 == "*" a { print $1; exit }' "$_sums")
     if [ -z "$_expected" ]; then
-        warn "SHA256SUMS no contiene $_asset; no verifico el tarball"
-        return 0
+        warn "SHA256SUMS no contiene $_asset"
+        return 1
     fi
 
     if command -v sha256sum >/dev/null 2>&1; then
@@ -300,8 +308,8 @@ verify_checksum() {
     elif command -v shasum >/dev/null 2>&1; then
         _actual=$(shasum -a 256 "$_file" | awk '{ print $1 }')
     else
-        warn "no encontré sha256sum ni shasum; no verifico el tarball"
-        return 0
+        warn "no encontré sha256sum ni shasum"
+        return 1
     fi
 
     if [ "$_actual" != "$_expected" ]; then
@@ -337,24 +345,41 @@ if [ "$FROM_SOURCE" != 1 ]; then
     info "Descargando $ASSET_URL"
 
     if http_get "$ASSET_URL" "$TMP/$ASSET" 2>/dev/null; then
+        checksum_ok=0
         if http_get "$BASE/SHA256SUMS" "$TMP/SHA256SUMS" 2>/dev/null; then
-            verify_checksum "$TMP/SHA256SUMS" "$ASSET" "$TMP/$ASSET"
+            if verify_checksum "$TMP/SHA256SUMS" "$ASSET" "$TMP/$ASSET"; then
+                checksum_ok=1
+            fi
         else
-            warn "el release no publica SHA256SUMS; continúo sin verificar"
+            warn "el release no publica SHA256SUMS"
         fi
 
-        mkdir -p "$TMP/extract"
-        if ! tar -xzf "$TMP/$ASSET" -C "$TMP/extract"; then
-            warn "no pude extraer $ASSET"
-        else
-            BIN_PATH=$(find_file "$TMP/extract" openwiz || true)
-            BG_PATH=$(find_file "$TMP/extract" openwiz-bg.sh || true)
-            SWAY_PATH=$(find_file "$TMP/extract" install-sway.sh || true)
-            if [ -z "$BIN_PATH" ] || [ -z "$BG_PATH" ] || [ -z "$SWAY_PATH" ]; then
-                warn "el tarball no contiene openwiz, openwiz-bg.sh e install-sway.sh"
-                BIN_PATH=''
-                BG_PATH=''
-                SWAY_PATH=''
+        if [ "$checksum_ok" != 1 ]; then
+            if [ "$OPENWIZ_INSECURE" = 1 ]; then
+                warn "OPENWIZ_INSECURE=1: instalaré el tarball sin checksum verificado"
+            elif [ -f "$ROOT/Cargo.toml" ]; then
+                warn "no hay checksum verificable; compilo desde fuente"
+                FROM_SOURCE=1
+            else
+                die 1 "no hay SHA256SUMS verificable para $ASSET y no hay checkout de openwiz para compilar.
+Usá OPENWIZ_INSECURE=1 sólo si aceptás el riesgo de instalar sin verificar."
+            fi
+        fi
+
+        if [ "$FROM_SOURCE" != 1 ]; then
+            mkdir -p "$TMP/extract"
+            if ! tar -xzf "$TMP/$ASSET" -C "$TMP/extract"; then
+                warn "no pude extraer $ASSET"
+            else
+                BIN_PATH=$(find_file "$TMP/extract" openwiz || true)
+                BG_PATH=$(find_file "$TMP/extract" openwiz-bg.sh || true)
+                SWAY_PATH=$(find_file "$TMP/extract" install-sway.sh || true)
+                if [ -z "$BIN_PATH" ] || [ -z "$BG_PATH" ] || [ -z "$SWAY_PATH" ]; then
+                    warn "el tarball no contiene openwiz, openwiz-bg.sh e install-sway.sh"
+                    BIN_PATH=''
+                    BG_PATH=''
+                    SWAY_PATH=''
+                fi
             fi
         fi
     else

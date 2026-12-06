@@ -144,7 +144,7 @@ fn alert_snapshots_and_restores_rgb() {
 fn alert_restores_temp_and_scene() {
     for initial in [
         json!({"mac":"a8bb50fa61f0","state":true,"dimming":80,"temp":2700,"rssi":-50}),
-        json!({"mac":"a8bb50fa61f1","state":false,"dimming":10,"sceneId":11,"rssi":-50}),
+        json!({"mac":"a8bb50fa61f1","state":true,"dimming":10,"sceneId":11,"rssi":-50}),
     ] {
         let mac = initial["mac"].as_str().unwrap().to_string();
         let (server, state) = fake_light(initial, false);
@@ -223,4 +223,32 @@ fn alert_parallel_lights() {
     let requests_b = server_b.finish();
     assert!(set_pilots(&requests_a).len() >= 2);
     assert!(set_pilots(&requests_b).len() >= 2);
+}
+
+#[test]
+fn alert_off_light_restore_does_not_reenable_scene_or_color() {
+    let mac = "a8bb50fa61f0";
+    let (server, _state) = fake_light(
+        json!({"mac":mac,"state":false,"dimming":100,"sceneId":11,"rssi":-50}),
+        false,
+    );
+    let io = io_for(&[(mac, server.addr)]);
+    let spec = AlertSpec {
+        level: Level::Info,
+        pattern: Some(Pattern::Pulse),
+        color: Some((1, 2, 3)),
+        duration: Some(Duration::from_millis(40)),
+        keyboard: false,
+    };
+    let outcome = run(&spec, &[(mac.to_string(), "Luz".to_string())], &io);
+    assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+    let requests = server.finish();
+    let sets = set_pilots(&requests);
+    let restore = sets.last().unwrap();
+    assert_eq!(restore["state"].as_bool(), Some(false));
+    assert_eq!(restore["dimming"].as_u64(), Some(100));
+    assert!(restore.get("sceneId").is_none(), "{restore:?}");
+    assert!(restore.get("r").is_none(), "{restore:?}");
+    assert!(restore.get("g").is_none(), "{restore:?}");
+    assert!(restore.get("b").is_none(), "{restore:?}");
 }

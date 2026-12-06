@@ -285,6 +285,9 @@ pub fn restore_params(pilot: &Pilot) -> SetPilotParams {
         dimming: pilot.dimming,
         ..Default::default()
     };
+    if !pilot.state {
+        return params;
+    }
     if let (Some(r), Some(g), Some(b)) = (pilot.r, pilot.g, pilot.b) {
         params.r = Some(r);
         params.g = Some(g);
@@ -400,13 +403,33 @@ mod tests {
         assert_eq!(params.r, None);
 
         let scene = Pilot {
-            state: false,
+            state: true,
             dimming: Some(10),
             scene_id: Some(11),
             ..Default::default()
         };
         let params = restore_params(&scene);
         assert_eq!(params.scene_id, Some(11));
+        assert_eq!(params.state, Some(true));
+    }
+
+    #[test]
+    fn restore_off_light_has_no_scene_or_color() {
+        let pilot = Pilot {
+            state: false,
+            dimming: Some(100),
+            scene_id: Some(11),
+            temp: Some(2700),
+            r: Some(1),
+            g: Some(2),
+            b: Some(3),
+            ..Default::default()
+        };
+        let params = restore_params(&pilot);
         assert_eq!(params.state, Some(false));
+        assert_eq!(params.dimming, Some(100));
+        assert_eq!(params.scene_id, None);
+        assert_eq!(params.temp, None);
+        assert_eq!((params.r, params.g, params.b), (None, None, None));
     }
 }
