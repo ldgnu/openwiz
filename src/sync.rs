@@ -409,6 +409,10 @@ pub struct WatchOptions {
     pub quiet: bool,
     pub state_path: PathBuf,
     pub stop: Option<Arc<AtomicBool>>,
+    /// Ventana para ignorar cambios causados por `openaula flash`.
+    pub suppression_window: Duration,
+    /// Ruta del marcador; tests pueden inyectarla.
+    pub marker_path: Option<PathBuf>,
 }
 
 static SYNC_STOP: AtomicBool = AtomicBool::new(false);
@@ -446,6 +450,23 @@ fn resolve_targets(store: &Store, reference: Option<&str>) -> Result<Vec<String>
         .into_iter()
         .map(|index| store.lights.lights[index].mac.clone())
         .collect())
+}
+
+fn suppression_active(opts: &WatchOptions) -> bool {
+    let path = opts
+        .marker_path
+        .clone()
+        .unwrap_or_else(crate::keyboard::suppression_marker_path);
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = metadata.modified() else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(modified)
+        .map(|elapsed| elapsed < opts.suppression_window)
+        .unwrap_or(true)
 }
 
 pub fn watch(store: &mut Store, opts: WatchOptions) -> Result<(), SyncError> {
@@ -565,6 +586,23 @@ pub fn watch(store: &mut Store, opts: WatchOptions) -> Result<(), SyncError> {
         };
         let (latest_lighting, latest_updated) = latest;
         let latest_hash = hash_lighting(&latest_lighting);
+
+        if suppression_active(&opts) {
+            if !opts.quiet {
+                eprintln!(
+                    "openwiz: sync ignora cambio de state.json por flash de teclado reciente"
+                );
+            }
+            last_signature = Some((
+                fs::metadata(&opts.state_path)
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok()),
+                latest_updated,
+            ));
+            thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+
         let cfg = SyncConfig::from(&store.config.settings.sync);
         let mut pushed = false;
         let outcome = apply_once(store, &targets, &opts.state_path, opts.quiet)?;
@@ -908,6 +946,8 @@ mod tests {
             quiet: true,
             state_path: state.clone(),
             stop: Some(Arc::clone(&stop)),
+            suppression_window: Duration::from_millis(100),
+            marker_path: Some(root.join("keyboard-flash")),
         };
         let mut watch_store = store;
         let handle = thread::spawn(move || watch(&mut watch_store, options));
@@ -937,6 +977,75 @@ mod tests {
         let error = push_once(&store, light, &root.join("state.json"), true).unwrap_err();
         assert!(matches!(error, SyncError::NoColor(_)));
         assert!(fake.set_pilots().is_empty());
+        fake.finish();
+        let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn sync_once_ignores_suppression_marker() {
+        let _port = SYNC_PORT_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let fake = FakeUdp::spawn();
+        let (store, root) = store_for(fake.addr, true);
+        let state = root.join("state.json");
+        let marker = root.join("keyboard-flash");
+        write_state(&state, 3, "2026-01-01T00:00:00Z");
+        fs::write(&marker, "ahora").unwrap();
+        let outcome = apply_once(&store, &["a8bb50fa61f0".to_string()], &state, true).unwrap();
+        assert_eq!(outcome.applied.len(), 1);
+        assert_eq!(fake.set_pilots().len(), 1);
+        fake.finish();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sync_watch_ignores_state_change_right_after_flash() {
+        let _port = SYNC_PORT_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let fake = FakeUdp::spawn();
+        let (store, root) = store_for(fake.addr, true);
+        let state = root.join("state.json");
+        let marker = root.join("keyboard-flash");
+        let stop = Arc::new(AtomicBool::new(false));
+        let options = WatchOptions {
+            once: false,
+            reverse: false,
+            force: false,
+            light: None,
+            quiet: true,
+            state_path: state.clone(),
+            stop: Some(Arc::clone(&stop)),
+            suppression_window: Duration::from_millis(500),
+            marker_path: Some(marker.clone()),
+        };
+        let mut watch_store = store;
+        let handle = thread::spawn(move || watch(&mut watch_store, options));
+        thread::sleep(Duration::from_millis(100));
+
+        fs::write(&marker, "flash").unwrap();
+        write_state(&state, 5, "2026-01-01T00:00:01Z");
+        thread::sleep(Duration::from_millis(900));
+
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&marker)
+            .unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(2))
+            .unwrap();
+        drop(file);
+        write_state(&state, 3, "2026-01-01T00:00:02Z");
+        thread::sleep(Duration::from_millis(700));
+
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap().unwrap();
+        let sets = fake.set_pilots();
+        assert_eq!(
+            sets.len(),
+            1,
+            "sólo debe aplicarse el estado posterior: {sets:?}"
+        );
+        assert_eq!(sets[0]["dimming"].as_u64(), Some(60));
         fake.finish();
         let _ = fs::remove_dir_all(root);
     }

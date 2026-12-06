@@ -33,6 +33,7 @@ bindsym $mod+$alt+8 exec --no-startup-id /home/ldgnu/.local/bin/openwiz key pres
 bindsym $mod+$alt+9 exec --no-startup-id /home/ldgnu/.local/bin/openwiz key preset:9
 bindsym $mod+$alt+0 exec --no-startup-id /home/ldgnu/.local/bin/openwiz --quiet temp 4000
 bindsym $mod+$alt+t exec --no-startup-id /home/ldgnu/.local/bin/openwiz key toggle
+bindsym $mod+$alt+o exec --no-startup-id /home/ldgnu/.local/bin/openwiz --quiet off
 bindsym $mod+$alt+f exec --no-startup-id /home/ldgnu/.local/bin/openwiz key flash
 bindsym $mod+$alt+Return exec --no-startup-id foot -a openwiz -e /home/ldgnu/.local/bin/openwiz
 bindsym --whole-window $mod+$alt+button4 exec --no-startup-id /home/ldgnu/.local/bin/openwiz --quiet dim +2
@@ -102,6 +103,11 @@ Variables útiles: `SWAY_CONFIG` (otro config), `OPENWIZ_BIN`,
 ~/.local/bin/openwiz-bg.sh
 ```
 
+- `openwiz-bg.sh --stop` mata el grupo de procesos completo (watch/sync y sus
+  hijos, incluido `dbus-monitor`) y `--restart` reinicia. El lock `bg.lock` no
+  se hereda en los hijos (`9>&-`); si quedó un lock huérfano, el script detecta
+  al que lo retiene y lo mata antes de reintentar.
+
 ## Troubleshooting
 
 | Síntoma | Causa probable | Fix |
@@ -110,6 +116,7 @@ Variables útiles: `SWAY_CONFIG` (otro config), `OPENWIZ_BIN`,
 | La rueda no dispara sobre una ventana | falta `--whole-window` | agregalo al `bindsym` |
 | El atajo quedó sin efecto | otro bind lo pisa | buscá el mismo `$mod+$alt+N` en el config y quitá el duplicado |
 | Querés volver atrás | — | `scripts/install-sway.sh --remove` o restaurá el `config.bak-openwiz-*` |
+| Quedó un `dbus-monitor` o el lock tomado | watcher viejo u orfandad | `openwiz-bg.sh --stop` y volvé a arrancar (o `--restart`) |
 
 Después de editar a mano, validá y recargá:
 

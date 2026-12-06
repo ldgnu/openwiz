@@ -1092,6 +1092,10 @@ fn command_watch(
                 libc::SIGINT,
                 watch_sigint as *const () as libc::sighandler_t,
             );
+            libc::signal(
+                libc::SIGTERM,
+                watch_sigint as *const () as libc::sighandler_t,
+            );
         }
         loop {
             if WATCH_STOP.load(Ordering::SeqCst) {
@@ -1127,6 +1131,10 @@ fn command_sync(
     if !once {
         unsafe {
             libc::signal(libc::SIGINT, sync_sigint as *const () as libc::sighandler_t);
+            libc::signal(
+                libc::SIGTERM,
+                sync_sigint as *const () as libc::sighandler_t,
+            );
         }
     }
     let options = WatchOptions {
@@ -1137,6 +1145,8 @@ fn command_sync(
         quiet,
         state_path: sync::default_state_path(),
         stop: None,
+        suppression_window: Duration::from_secs(2),
+        marker_path: None,
     };
     sync::watch(&mut store, options).map_err(|error| coded(error.exit_code(), error.to_string()))
 }

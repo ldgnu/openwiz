@@ -3,6 +3,7 @@
 use std::{
     env, fmt,
     io::{BufRead, BufReader},
+    os::unix::process::CommandExt,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -46,12 +47,18 @@ pub struct WatchHandle {
 }
 
 impl WatchHandle {
-    /// Mata `dbus-monitor` y espera a los threads hasta 1 s.
+    /// Mata `dbus-monitor` (y su grupo) y espera a los threads hasta 1 s.
     pub fn stop(&mut self) {
         if self.stopped {
             return;
         }
         self.stopped = true;
+        // El child se lanza como líder de su propio grupo: matamos el grupo
+        // completo para no dejar hijos (p.ej. un `sleep` de prueba) vivos.
+        let pid = self.child.id() as i32;
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         let deadline = Instant::now() + Duration::from_secs(1);
@@ -97,6 +104,7 @@ where
         .arg("interface='org.freedesktop.Notifications',member='Notify'")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .map_err(|error| WatchError::Spawn(error.to_string()))?;
     let stdout = child
@@ -397,15 +405,37 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("openwiz-dbus-stop-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("child.pid");
+        let grandchild = dir.join("grandchild.pid");
         let script = dir.join("dbus-monitor");
-        fs::write(&script, "#!/bin/sh\nexec sleep 5\n").unwrap();
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nsleep 5 &\nprintf '%s' \"$!\" > '{}'\nwait\n",
+                pidfile.display(),
+                grandchild.display()
+            ),
+        )
+        .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut handle = watch_with_program(script, |_| {}).unwrap();
-        thread::sleep(Duration::from_millis(80));
+        thread::sleep(Duration::from_millis(150));
         let started = Instant::now();
         handle.stop();
         assert!(started.elapsed() < Duration::from_secs(1));
+
+        // El child y su descendiente deben estar muertos.
+        for (label, file) in [("child", &pidfile), ("grandchild", &grandchild)] {
+            let pid = fs::read_to_string(file).unwrap();
+            let pid = pid.trim();
+            let alive = std::process::Command::new("kill")
+                .args(["-0", pid])
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            assert!(!alive, "el {label} {pid} sigue vivo tras stop()");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 }

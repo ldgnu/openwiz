@@ -87,6 +87,23 @@ color, devuelve `NoColor` y no inventa un RGB.
 `watch` hace polling cada 200 ms (sin inotify), espera 120 ms para coalescer
 ráfagas y relee el archivo antes de aplicar.
 
+## Supresión de flashes del teclado
+
+`openaula flash` reescribe `state.json` al restaurar el estado previo. Sin
+protección, `openwiz sync` interpretaría esa reescritura como un cambio del
+usuario y aplicaría al foco el color/brillo del teclado, pisando lo que el
+usuario acababa de elegir.
+
+Para evitarlo, `keyboard::flash()` escribe un marcador en
+`$XDG_RUNTIME_DIR/openwiz/keyboard-flash` (fallback
+`$XDG_CACHE_HOME/openwiz/keyboard-flash`) antes y después de ejecutar
+`openaula flash`. `sync watch` ignora los cambios de `state.json` cuyo mtime
+esté dentro de una ventana de supresión de **2000 ms** por defecto. El cambio
+se marca como visto para no aplicarlo más tarde. `sync --once` / `apply_once`
+no se suprimen: son pasadas manuales explícitas.
+
+La ventana es configurable en `WatchOptions.suppression_window` para tests.
+
 ## Por qué no `openaula watch --notifications`
 
 Porque produce **doble pulso**: openaula notifica el cambio y openwiz, que ya

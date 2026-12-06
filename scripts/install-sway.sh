@@ -46,6 +46,7 @@ print_block() {
     cat <<OPENWIZ_BLOCK
 # >>> openwiz >>>
 # openwiz — luces WiZ. Capa Super+Alt. No usar Alt solo: Alt+1..0 = workspaces 11-20.
+# Super+Alt+o = apagar; Super+Alt+t = toggle.
 bindsym \$mod+\$alt+1 exec --no-startup-id $OPENWIZ_BIN key preset:1
 bindsym \$mod+\$alt+2 exec --no-startup-id $OPENWIZ_BIN key preset:2
 bindsym \$mod+\$alt+3 exec --no-startup-id $OPENWIZ_BIN key preset:3
@@ -57,6 +58,7 @@ bindsym \$mod+\$alt+8 exec --no-startup-id $OPENWIZ_BIN key preset:8
 bindsym \$mod+\$alt+9 exec --no-startup-id $OPENWIZ_BIN key preset:9
 bindsym \$mod+\$alt+0 exec --no-startup-id $OPENWIZ_BIN --quiet temp 4000
 bindsym \$mod+\$alt+t exec --no-startup-id $OPENWIZ_BIN key toggle
+bindsym \$mod+\$alt+o exec --no-startup-id $OPENWIZ_BIN --quiet off
 bindsym \$mod+\$alt+f exec --no-startup-id $OPENWIZ_BIN key flash
 bindsym \$mod+\$alt+Return exec --no-startup-id foot -a openwiz -e $OPENWIZ_BIN
 bindsym --whole-window \$mod+\$alt+button4 exec --no-startup-id $OPENWIZ_BIN --quiet dim +2

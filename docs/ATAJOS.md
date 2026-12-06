@@ -154,10 +154,14 @@ la config para poder sacarla sin tocar el resto.
 | `Super+Alt+1`..`9` | `key preset:1` .. `key preset:9` |
 | `Super+Alt+0` | `temp 4000` (blanco neutro) |
 | `Super+Alt+t` | `key toggle` |
+| `Super+Alt+o` | `off` (apaga directo) |
 | `Super+Alt+f` | `key flash` |
 | `Super+Alt+Return` | Abre la TUI en `foot` |
 | `Super+Alt+rueda arriba` | `dim +2` |
 | `Super+Alt+rueda abajo` | `dim -2` |
+
+`t` alterna el estado (prende si está apagada, apaga si está prendida); `o` apaga
+directo, sin alternar.
 
 ### Por qué Super+Alt y no Alt
 

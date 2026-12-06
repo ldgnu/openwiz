@@ -25,7 +25,7 @@ pedido del dueño hasta el día siguiente.
 
 ## Verificación
 
-- 174 tests: 115 de librería, 5 de alertas, 10 de engine y 44 de integración.
+- 179 tests: 120 de librería, 5 de alertas, 10 de engine y 44 de integración.
 - Binario 0.1.0 instalado en `~/.local/bin/openwiz`.
 - Bloque de Sway instalado y validado en esta máquina.
 - `openwiz-bg.sh` e `install-sway.sh` instalados por `install.sh`/Makefile.
