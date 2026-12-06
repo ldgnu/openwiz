@@ -2,12 +2,13 @@
 
 use std::{
     collections::HashMap,
+    net::{Ipv4Addr, SocketAddr},
     time::{Duration, Instant},
 };
 
 use crate::{
     discovery::DiscoveredLight,
-    engine::{Desired, LightState},
+    engine::{Desired, EngineLight, LightState},
     scenes::SCENES,
     store::{Capabilities, Light, Store},
     tui::keys::UiMode,
@@ -1075,6 +1076,15 @@ pub fn rgb_hex((r, g, b): (u8, u8, u8)) -> String {
     format!("#{r:02X}{g:02X}{b:02X}")
 }
 
+pub fn engine_light_for(mac: &str, name: &str, ip: &str, port: u16) -> Option<EngineLight> {
+    let ip = ip.parse::<Ipv4Addr>().ok()?;
+    Some(EngineLight {
+        mac: mac.to_string(),
+        name: name.to_string(),
+        addr: SocketAddr::new(ip.into(), port),
+    })
+}
+
 pub fn preset_rgb(number: u8) -> Option<(u8, u8, u8)> {
     number
         .checked_sub(1)
@@ -1394,5 +1404,50 @@ mod tests {
         let loaded = crate::store::Store::load_from(paths.clone()).unwrap();
         assert!(!loaded.config.settings.sync.enabled);
         let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn discovery_added_lights_are_registered_in_engine() {
+        use crate::engine::{Engine, EngineSettings};
+        use std::time::Duration;
+
+        let mut app = app();
+        app.begin_discovery();
+        app.set_discovery_results(vec![crate::discovery::DiscoveredLight {
+            ip: "127.0.0.1".parse().unwrap(),
+            mac: "a8bb50fa61f9".to_string(),
+            pilot: crate::proto::Pilot {
+                mac: "a8bb50fa61f9".to_string(),
+                ..Default::default()
+            },
+            system: None,
+            model: None,
+        }]);
+        let added = app.discovery_add_all_new();
+        assert_eq!(added.len(), 1);
+        let light = engine_light_for("a8bb50fa61f9", "Nueva", &added[0].ip, 38899)
+            .expect("la entrada tiene IP");
+        let (engine, _events) = Engine::start(
+            Vec::new(),
+            EngineSettings {
+                request_timeout: Duration::from_millis(50),
+                retries: 0,
+                reconcile_every: None,
+                coalesce: Duration::from_millis(0),
+            },
+        );
+        engine.add_light(light);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if engine
+                .snapshot()
+                .iter()
+                .any(|state| state.mac == "a8bb50fa61f9")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        engine.shutdown().unwrap();
     }
 }

@@ -359,3 +359,100 @@ fn priority_high_over_refresh() {
     engine.shutdown().unwrap();
     fake.finish();
 }
+
+#[test]
+fn add_light_after_start_becomes_controllable() {
+    let fake = FakeServer::spawn(|request| match request["method"].as_str() {
+        Some("setPilot") => Some(response("setPilot", json!({"success": true}))),
+        Some("getPilot") => Some(response(
+            "getPilot",
+            json!({"mac": MAC, "state": true, "dimming": 70, "rssi": -50}),
+        )),
+        _ => None,
+    });
+    let (engine, _events) = Engine::start(Vec::new(), settings(100, 10));
+    assert!(engine.snapshot().is_empty());
+
+    engine.add_light(light(&fake));
+    wait_until(&engine, Duration::from_secs(2), |state| state.mac == MAC);
+
+    engine.set_power(&[MAC.to_string()], true);
+    let state = wait_until(&engine, Duration::from_secs(2), |state| {
+        !state.pending && state.confirmed.as_ref().is_some_and(|pilot| pilot.state)
+    });
+    assert!(state.online);
+
+    engine.shutdown().unwrap();
+    fake.finish();
+}
+
+#[test]
+fn add_duplicate_updates_instead_of_duplicating() {
+    let first = FakeServer::spawn(|_request| None);
+    let second = FakeServer::spawn(|request| match request["method"].as_str() {
+        Some("setPilot") => Some(response("setPilot", json!({"success": true}))),
+        Some("getPilot") => Some(response(
+            "getPilot",
+            json!({"mac": MAC, "state": true, "dimming": 70, "rssi": -50}),
+        )),
+        _ => None,
+    });
+    let (engine, _events) = Engine::start(vec![light(&first)], settings(100, 10));
+
+    engine.add_light(EngineLight {
+        mac: MAC.to_string(),
+        name: "Renombrada".to_string(),
+        addr: second.addr,
+    });
+    let state = wait_until(&engine, Duration::from_secs(2), |state| {
+        state.mac == MAC && state.name == "Renombrada"
+    });
+    assert_eq!(state.name, "Renombrada");
+    assert_eq!(engine.snapshot().len(), 1);
+
+    engine.set_power(&[MAC.to_string()], true);
+    wait_until(&engine, Duration::from_secs(2), |state| {
+        !state.pending && state.confirmed.as_ref().is_some_and(|pilot| pilot.state)
+    });
+    assert!(
+        second
+            .requests()
+            .iter()
+            .any(|request| request["method"].as_str() == Some("setPilot")),
+        "el worker debe usar la addr nueva sin recrearse"
+    );
+
+    engine.shutdown().unwrap();
+    first.finish();
+    second.finish();
+}
+
+#[test]
+fn remove_light_stops_worker_and_drops_state() {
+    let fake = FakeServer::spawn(|request| match request["method"].as_str() {
+        Some("getPilot") => Some(response(
+            "getPilot",
+            json!({"mac": MAC, "state": false, "dimming": 10, "rssi": -60}),
+        )),
+        _ => None,
+    });
+    let (engine, _events) = Engine::start(vec![light(&fake)], settings(100, 10));
+    wait_until(&engine, Duration::from_secs(2), |state| state.mac == MAC);
+
+    engine.remove_light(MAC);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if engine.snapshot().is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "la luz no desapareció del snapshot"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    engine.remove_light("no-existe");
+
+    engine.shutdown().unwrap();
+    fake.finish();
+}

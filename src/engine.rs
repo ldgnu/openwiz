@@ -7,7 +7,10 @@ use std::{
     collections::HashMap,
     io,
     net::SocketAddr,
-    sync::mpsc::{self, Receiver, Sender, SyncSender},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender, SyncSender},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -256,7 +259,7 @@ enum WorkerReport {
 }
 
 struct WorkerHandle {
-    addr: SocketAddr,
+    addr: Arc<Mutex<SocketAddr>>,
     high: SyncSender<Desired>,
     low: SyncSender<()>,
     kick: Sender<()>,
@@ -352,22 +355,12 @@ fn coordinator(
                     order.push(mac.clone());
                 }
 
-                let needs_worker = workers
-                    .get(&mac)
-                    .map(|worker| worker.addr != light.addr)
-                    .unwrap_or(true);
-                if needs_worker {
-                    if let Some(old) = workers.remove(&mac) {
-                        let _ = stop_workers(HashMap::from([(mac.clone(), old)]));
+                if let Some(worker) = workers.get(&mac) {
+                    if let Ok(mut addr) = worker.addr.lock() {
+                        *addr = light.addr;
                     }
+                } else {
                     let worker = spawn_worker(light, &settings, worker_tx.clone());
-                    if let Some(state) = states.get(&mac)
-                        && state.pending
-                        && let Some(desired) = state.desired
-                    {
-                        let _ = worker.high.send(desired);
-                        let _ = worker.kick.send(());
-                    }
                     workers.insert(mac.clone(), worker);
                 }
                 if let Some(state) = states.get(&mac) {
@@ -488,10 +481,20 @@ fn spawn_worker(
     let timeout = settings.request_timeout;
     let retries = settings.retries;
     let coalesce = settings.coalesce;
-    let addr = light.addr;
+    let addr = Arc::new(Mutex::new(light.addr));
+    let worker_addr = Arc::clone(&addr);
+    let mac = light.mac;
     let handle = thread::spawn(move || {
         worker_loop(
-            light, timeout, retries, coalesce, high_rx, low_rx, kick_rx, result_tx,
+            mac,
+            worker_addr,
+            timeout,
+            retries,
+            coalesce,
+            high_rx,
+            low_rx,
+            kick_rx,
+            result_tx,
         )
     });
     WorkerHandle {
@@ -505,7 +508,8 @@ fn spawn_worker(
 
 #[allow(clippy::too_many_arguments)]
 fn worker_loop(
-    light: EngineLight,
+    mac: String,
+    addr: Arc<Mutex<SocketAddr>>,
     request_timeout: Duration,
     retries: u32,
     coalesce: Duration,
@@ -514,13 +518,18 @@ fn worker_loop(
     kick: Receiver<()>,
     result_tx: Sender<CoordinatorMessage>,
 ) {
-    let client = UdpClient::with_options(light.addr, request_timeout, retries);
     let mut last_pilot: Option<Pilot> = None;
 
     loop {
         if kick.recv().is_err() {
             break;
         }
+
+        let current_addr = addr
+            .lock()
+            .map(|addr| *addr)
+            .unwrap_or_else(|poison| *poison.into_inner());
+        let client = UdpClient::with_options(current_addr, request_timeout, retries);
 
         let mut chosen = None;
         while let Ok(desired) = high.try_recv() {
@@ -545,7 +554,7 @@ fn worker_loop(
                         last_pilot = Some(pilot.clone());
                     }
                     let _ = result_tx.send(CoordinatorMessage::Report(WorkerReport::Refresh {
-                        mac: light.mac.clone(),
+                        mac: mac.clone(),
                         result,
                     }));
                 }
@@ -568,14 +577,14 @@ fn worker_loop(
                 let pilot = client
                     .get_pilot()
                     .ok()
-                    .unwrap_or_else(|| synthesize_pilot(&light.mac, desired, last_pilot.as_ref()));
+                    .unwrap_or_else(|| synthesize_pilot(&mac, desired, last_pilot.as_ref()));
                 last_pilot = Some(pilot.clone());
                 Ok(pilot)
             }
             Err(error) => Err(error.to_string()),
         };
         let _ = result_tx.send(CoordinatorMessage::Report(WorkerReport::Apply {
-            mac: light.mac.clone(),
+            mac: mac.clone(),
             result,
         }));
     }

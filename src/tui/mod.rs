@@ -377,13 +377,13 @@ fn handle_action(
         Action::ModalReset => app.color_reset(),
         Action::ModalAdd => {
             if let Some(entry) = app.discovery_add_selected() {
-                persist_discovered(store, app, &entry)?;
+                persist_discovered(store, app, &entry, engine)?;
                 engine.refresh_all();
             }
         }
         Action::ModalAddAll => {
             for entry in app.discovery_add_all_new() {
-                persist_discovered(store, app, &entry)?;
+                persist_discovered(store, app, &entry, engine)?;
             }
             engine.refresh_all();
         }
@@ -461,7 +461,12 @@ fn start_discovery(store: &Store) -> Receiver<Result<Vec<DiscoveredLight>, Strin
     receiver
 }
 
-fn persist_discovered(store: &mut Store, app: &mut App, entry: &DiscoveredEntry) -> Result<()> {
+fn persist_discovered(
+    store: &mut Store,
+    app: &mut App,
+    entry: &DiscoveredEntry,
+    engine: &Engine,
+) -> Result<()> {
     if let Some(index) = store.find_by_mac(&entry.mac) {
         let light = &mut store.lights.lights[index];
         light.last_ip = Some(entry.ip.clone());
@@ -469,9 +474,17 @@ fn persist_discovered(store: &mut Store, app: &mut App, entry: &DiscoveredEntry)
         light.model = entry.model.clone();
         light.fw_version = entry.fw_version.clone();
         let mac = light.mac.clone();
+        let name = light.name.clone();
+        let ip = light.last_ip.clone();
         let meta = LightMeta::from_light(light);
         store.save_lights()?;
         app.update_meta(&mac, meta);
+        if let Some(engine_light) = ip
+            .as_deref()
+            .and_then(|ip| crate::tui::app::engine_light_for(&mac, &name, ip, PORT))
+        {
+            engine.add_light(engine_light);
+        }
         app.push_log(format!("{mac}: actualizada por discovery"));
     } else {
         let name = suggested_name(
@@ -505,10 +518,13 @@ fn persist_discovered(store: &mut Store, app: &mut App, entry: &DiscoveredEntry)
             },
             meta,
         );
-        app.push_log(format!(
-            "{}: agregada (reiniciá para controlarla)",
-            light.mac
-        ));
+        let name = light.name.clone();
+        if let Some(engine_light) =
+            crate::tui::app::engine_light_for(&light.mac, &name, &entry.ip, PORT)
+        {
+            engine.add_light(engine_light);
+        }
+        app.push_log(format!("{}: agregada", light.mac));
     }
     Ok(())
 }
