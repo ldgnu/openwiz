@@ -39,8 +39,10 @@ pub fn render(frame: &mut Frame, app: &App) {
     .split(area);
 
     let header = format!(
-        "openwiz · Alcance: {} · SYNC: OFF · teclado: —",
-        app.target_label()
+        "openwiz · Alcance: {} · SYNC: {} · teclado: {}",
+        app.target_label(),
+        if app.sync_enabled { "ON" } else { "OFF" },
+        if app.keyboard_ok { "OK" } else { "—" }
     );
     frame.render_widget(
         Paragraph::new(header).style(Style::default().fg(Color::Cyan)),
@@ -491,11 +493,11 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Line::from("Global: q salir · ? cerrar · Tab foco · g alcance · a todas"),
         Line::from("Lista: j/k ↑/↓ mover · Home/End · / filtrar · h ocultar"),
         Line::from("Control: espacio on/off · ←/→ brillo · 1-9 presets"),
-        Line::from("Color: c editor (M2b2) · f flash (M2b2)"),
+        Line::from("Color: c editor · f flash · y sync"),
         Line::from("Temp: t entrar · ←/→ ±100K · Shift ±500K · Esc salir"),
-        Line::from("Escenas: s selector (M2b2)"),
+        Line::from("Escenas: s selector"),
         Line::from(""),
-        Line::from("Otras: d descubrir · r renombrar · y sync · l log"),
+        Line::from("Otras: d descubrir · r renombrar · l log · Y sync por luz (próximamente)"),
         Line::from("? o Esc cierra esta ayuda"),
     ];
     frame.render_widget(
@@ -670,5 +672,29 @@ mod tests {
         assert!(text.contains("Nuevas"), "{text}");
         assert!(text.contains("Conocidas"), "{text}");
         assert!(text.contains("a8bb50fa61f9"), "{text}");
+    }
+    #[test]
+    fn header_reflects_sync_and_keyboard_status() {
+        let mut app = app();
+        app.set_sync_enabled(true);
+        app.set_keyboard_ok(true);
+        let text = render_text(&app, 100, 30);
+        assert!(text.contains("SYNC: ON"), "{text}");
+        assert!(text.contains("teclado: OK"), "{text}");
+
+        app.set_sync_enabled(false);
+        app.set_keyboard_ok(false);
+        let text = render_text(&app, 100, 30);
+        assert!(text.contains("SYNC: OFF"), "{text}");
+        assert!(text.contains("teclado: —"), "{text}");
+    }
+
+    #[test]
+    fn ui_has_no_pendiente_m2b2() {
+        let mut app = app();
+        app.help = true;
+        let text = render_text(&app, 100, 30);
+        assert!(!text.contains("M2b2"), "{text}");
+        assert!(!text.contains("pendiente M2b2"), "{text}");
     }
 }

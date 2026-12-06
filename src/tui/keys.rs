@@ -61,6 +61,7 @@ pub enum Action {
     ModalReset,
     ModalAdd,
     ModalAddAll,
+    SyncPerLight,
     Noop,
 }
 
@@ -146,6 +147,7 @@ pub fn map_key(key: KeyEvent, mode: UiMode) -> Action {
             KeyCode::Char('h') => Action::Hide,
             KeyCode::Char('f') => Action::Flash,
             KeyCode::Char('y') => Action::Sync,
+            KeyCode::Char('Y') => Action::SyncPerLight,
             KeyCode::Char('l') => Action::Log,
             KeyCode::Esc => Action::Noop,
             _ => Action::Noop,

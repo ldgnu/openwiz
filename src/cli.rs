@@ -1,8 +1,13 @@
 //! CLI de openwiz (M1, sin TUI).
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::{Ipv4Addr, SocketAddr},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
     time::Duration,
 };
 
@@ -12,11 +17,15 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::{
+    alerts::{self, AlertOutcome, AlertSpec, Level, Pattern, UdpAlertIo},
     coded,
+    dbus::{self, Notification},
     discovery::{self, DiscoverOptions, DiscoveredLight},
+    keyboard,
     lock::Lock,
-    proto::{Pilot, SetPilotParams, UdpClient},
+    proto::{PORT, Pilot, SetPilotParams, UdpClient},
     store::{Capabilities, Light, Store, suggested_name, validate_name},
+    sync::{self, WatchOptions},
     target::{self, Target},
 };
 
@@ -119,6 +128,44 @@ pub enum Command {
     Scene {
         /// Número, next, prev o nombre de escena.
         value: String,
+        #[arg(long, value_name = "REF")]
+        light: Option<String>,
+    },
+    /// Lanza una alerta luminosa y opcionalmente un flash de teclado.
+    Alert {
+        #[arg(long, default_value = "info")]
+        level: String,
+        #[arg(long, value_name = "REF")]
+        light: Option<String>,
+        #[arg(long, value_name = "MS")]
+        duration_ms: Option<u64>,
+        #[arg(long, value_name = "HEX")]
+        color: Option<String>,
+        #[arg(long, value_name = "PATTERN")]
+        pattern: Option<String>,
+        #[arg(long)]
+        no_keyboard: bool,
+    },
+    /// Vigila notificaciones de escritorio críticas.
+    Watch {
+        /// Por ahora es el único watcher; se mantiene por compatibilidad.
+        #[arg(long)]
+        notifications: bool,
+        #[arg(long)]
+        no_keyboard: bool,
+        #[arg(long, value_name = "REF")]
+        light: Option<String>,
+        #[arg(long)]
+        once: bool,
+    },
+    /// Sincroniza el teclado AULA/openaula con las luces.
+    Sync {
+        #[arg(long)]
+        once: bool,
+        #[arg(long)]
+        reverse: bool,
+        #[arg(long)]
+        force: bool,
         #[arg(long, value_name = "REF")]
         light: Option<String>,
     },
@@ -306,6 +353,34 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Color { value, light } => command_color(&value, light.as_deref(), quiet),
         Command::Temp { value, light } => command_temp(&value, light.as_deref(), quiet),
         Command::Scene { value, light } => command_scene(&value, light.as_deref(), quiet),
+        Command::Alert {
+            level,
+            light,
+            duration_ms,
+            color,
+            pattern,
+            no_keyboard,
+        } => command_alert(
+            &level,
+            light.as_deref(),
+            duration_ms,
+            color.as_deref(),
+            pattern.as_deref(),
+            no_keyboard,
+            quiet,
+        ),
+        Command::Watch {
+            notifications: _,
+            no_keyboard,
+            light,
+            once,
+        } => command_watch(light.as_deref(), no_keyboard, once, quiet),
+        Command::Sync {
+            once,
+            reverse,
+            force,
+            light,
+        } => command_sync(once, reverse, force, light.as_deref(), quiet),
         Command::Lights { command } => match command {
             LightsCommand::Rename { reference, name } => command_rename(&reference, &name, quiet),
             LightsCommand::Remove { reference } => command_remove(&reference, quiet),
@@ -759,6 +834,309 @@ fn command_discover(json: bool, subnet: Option<String>, add: bool, quiet: bool) 
         }
     }
     Ok(())
+}
+
+fn alert_addrs(store: &Store, indices: &[usize]) -> HashMap<String, SocketAddr> {
+    let mut addrs = HashMap::new();
+    for index in indices {
+        let light = &store.lights.lights[*index];
+        if let Some(ip) = light
+            .last_ip
+            .as_deref()
+            .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+        {
+            addrs.insert(light.mac.clone(), SocketAddr::new(ip.into(), PORT));
+        }
+    }
+    addrs
+}
+
+fn alert_lights(store: &Store, indices: &[usize]) -> Vec<(String, String)> {
+    indices
+        .iter()
+        .map(|index| {
+            let light = &store.lights.lights[*index];
+            (light.mac.clone(), light.name.clone())
+        })
+        .collect()
+}
+
+fn command_alert(
+    level: &str,
+    reference: Option<&str>,
+    duration_ms: Option<u64>,
+    color: Option<&str>,
+    pattern: Option<&str>,
+    no_keyboard: bool,
+    quiet: bool,
+) -> Result<()> {
+    let level = Level::parse(level)
+        .ok_or_else(|| coded(2, format!("nivel de alerta inválido «{level}»")))?;
+    let pattern = match pattern {
+        Some(pattern) => Some(
+            Pattern::parse(pattern)
+                .ok_or_else(|| coded(2, format!("patrón inválido «{pattern}»")))?,
+        ),
+        None => None,
+    };
+    let color = match color {
+        Some(color) => Some(parse_color(color)?),
+        None => None,
+    };
+    let duration = duration_ms.map(Duration::from_millis);
+    let mut store = Store::load()?;
+    require_lights(&store)?;
+    let indices = selected_indices(&mut store, reference)?;
+    let lights = alert_lights(&store, &indices);
+    let addrs = alert_addrs(&store, &indices);
+    let io = UdpAlertIo::new(addrs, Duration::from_millis(700), 1);
+    let spec = AlertSpec {
+        level,
+        pattern,
+        color,
+        duration,
+        keyboard: !no_keyboard,
+    };
+
+    let keyboard_rx = if spec.keyboard && keyboard::available() {
+        let rgb = spec.color();
+        let flash_duration = spec
+            .duration
+            .unwrap_or(Duration::from_millis(300))
+            .min(Duration::from_secs(60));
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(keyboard::flash(rgb, flash_duration));
+        });
+        Some(receiver)
+    } else {
+        None
+    };
+
+    let mut outcome = alerts::run(&spec, &lights, &io);
+    if let Some(receiver) = keyboard_rx {
+        match receiver.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(())) => outcome.keyboard = true,
+            Ok(Err(error)) => {
+                if !quiet {
+                    eprintln!("openwiz: teclado: {error}");
+                }
+            }
+            Err(_) => {
+                if !quiet {
+                    eprintln!("openwiz: teclado: timeout");
+                }
+            }
+        }
+    }
+
+    if !quiet {
+        for mac in &outcome.pulsed {
+            println!("alerta: {mac}");
+        }
+        for (mac, error) in &outcome.skipped {
+            eprintln!("openwiz: {mac}: {error}");
+        }
+        if outcome.keyboard {
+            println!("teclado: flash");
+        }
+    }
+
+    if !outcome.pulsed.is_empty() {
+        if !outcome.skipped.is_empty() {
+            return Err(coded(
+                5,
+                format!("alerta con {} luz/luces fallidas", outcome.skipped.len()),
+            ));
+        }
+        return Ok(());
+    }
+    if outcome.keyboard {
+        return Ok(());
+    }
+    Err(coded(4, "ninguna luz respondió a la alerta"))
+}
+
+fn command_key_flash(store: &Store, indices: &[usize]) -> Result<()> {
+    let color = parse_color(&store.config.settings.alert.color).unwrap_or((255, 255, 255));
+    let spec = AlertSpec {
+        level: Level::Info,
+        pattern: Some(Pattern::Pulse),
+        color: Some(color),
+        duration: Some(Duration::from_millis(300)),
+        keyboard: false,
+    };
+    let lights = alert_lights(store, indices);
+    let io = UdpAlertIo::new(alert_addrs(store, indices), Duration::from_millis(700), 1);
+    let outcome = alerts::run(&spec, &lights, &io);
+    if outcome.pulsed.is_empty() {
+        return Err(coded(4, "ninguna luz respondió al flash"));
+    }
+    Ok(())
+}
+
+static WATCH_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn watch_sigint(_: libc::c_int) {
+    WATCH_STOP.store(true, Ordering::SeqCst);
+}
+
+fn log_watch(notification: &Notification, outcome: &AlertOutcome) {
+    eprintln!(
+        "openwiz: notificación «{}» de {}: {} pulsada(s), {} omitida(s)",
+        notification.summary,
+        notification.app,
+        outcome.pulsed.len(),
+        outcome.skipped.len()
+    );
+    for (mac, error) in &outcome.skipped {
+        eprintln!("openwiz: {mac}: {error}");
+    }
+}
+
+fn run_watch_alert(
+    notification: &Notification,
+    reference: Option<&str>,
+    no_keyboard: bool,
+) -> AlertOutcome {
+    let _ = notification;
+    let mut store = match Store::load() {
+        Ok(store) => store,
+        Err(error) => {
+            return AlertOutcome {
+                skipped: vec![(String::new(), error.to_string())],
+                ..Default::default()
+            };
+        }
+    };
+    let indices = match selected_indices(&mut store, reference) {
+        Ok(indices) => indices,
+        Err(error) => {
+            return AlertOutcome {
+                skipped: vec![(String::new(), error.to_string())],
+                ..Default::default()
+            };
+        }
+    };
+    let lights = alert_lights(&store, &indices);
+    let io = UdpAlertIo::new(alert_addrs(&store, &indices), Duration::from_millis(700), 1);
+    let spec = AlertSpec {
+        level: Level::Critical,
+        pattern: None,
+        color: None,
+        duration: None,
+        keyboard: !no_keyboard,
+    };
+    let keyboard_rx = if spec.keyboard && keyboard::available() {
+        let rgb = spec.color();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(keyboard::flash(rgb, Duration::from_millis(300)));
+        });
+        Some(receiver)
+    } else {
+        None
+    };
+    let mut outcome = alerts::run(&spec, &lights, &io);
+    if let Some(receiver) = keyboard_rx
+        && let Ok(Ok(())) = receiver.recv_timeout(Duration::from_secs(2))
+    {
+        outcome.keyboard = true;
+    }
+    outcome
+}
+
+fn command_watch(
+    reference: Option<&str>,
+    no_keyboard: bool,
+    once: bool,
+    quiet: bool,
+) -> Result<()> {
+    let store = Store::load()?;
+    require_lights(&store)?;
+    let (result_tx, result_rx) = mpsc::channel::<(Notification, AlertOutcome)>();
+    let light = reference.map(str::to_string);
+    let handler = move |notification: Notification| {
+        let sender = result_tx.clone();
+        let light = light.clone();
+        thread::spawn(move || {
+            let outcome = run_watch_alert(&notification, light.as_deref(), no_keyboard);
+            let _ = sender.send((notification, outcome));
+        });
+    };
+    let mut handle = match dbus::watch(handler) {
+        Ok(handle) => handle,
+        Err(error) => return Err(coded(6, error.to_string())),
+    };
+
+    if once {
+        match result_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok((notification, outcome)) => {
+                if !quiet {
+                    log_watch(&notification, &outcome);
+                }
+                handle.stop();
+                Ok(())
+            }
+            Err(_) => {
+                handle.stop();
+                Err(coded(4, "no llegó ninguna notificación crítica en 3 s"))
+            }
+        }
+    } else {
+        WATCH_STOP.store(false, Ordering::SeqCst);
+        unsafe {
+            libc::signal(
+                libc::SIGINT,
+                watch_sigint as *const () as libc::sighandler_t,
+            );
+        }
+        loop {
+            if WATCH_STOP.load(Ordering::SeqCst) {
+                break;
+            }
+            match result_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok((notification, outcome)) => {
+                    if !quiet {
+                        log_watch(&notification, &outcome);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        handle.stop();
+        Ok(())
+    }
+}
+
+extern "C" fn sync_sigint(_: libc::c_int) {
+    crate::sync::request_stop();
+}
+
+fn command_sync(
+    once: bool,
+    reverse: bool,
+    force: bool,
+    reference: Option<&str>,
+    quiet: bool,
+) -> Result<()> {
+    let mut store = Store::load()?;
+    if !once {
+        unsafe {
+            libc::signal(libc::SIGINT, sync_sigint as *const () as libc::sighandler_t);
+        }
+    }
+    let options = WatchOptions {
+        once,
+        reverse,
+        force,
+        light: reference.map(str::to_string),
+        quiet,
+        state_path: sync::default_state_path(),
+        stop: None,
+    };
+    sync::watch(&mut store, options).map_err(|error| coded(error.exit_code(), error.to_string()))
 }
 
 fn command_power(
@@ -1347,6 +1725,11 @@ fn command_add(mac: &str, name: Option<&str>, ip: Option<&str>, quiet: bool) -> 
 fn command_key(action: &str) -> Result<()> {
     let mut store = Store::load()?;
     let action = parse_key_action(action, store.config.settings.hotkey_brightness_step)?;
+    if action == KeyAction::SyncToggle {
+        store.config.settings.sync.enabled = !store.config.settings.sync.enabled;
+        store.save_config()?;
+        return Ok(());
+    }
     require_lights(&store)?;
     let target = target::active_target(&store.lights.lights, &store.config.settings.target);
     let indices = target::indices_for(&store.lights.lights, &target);
@@ -1366,6 +1749,10 @@ fn command_key(action: &str) -> Result<()> {
     } else {
         None
     };
+
+    if action == KeyAction::Flash {
+        return command_key_flash(&store, &indices);
+    }
 
     let total = indices.len();
     let results = if action.idempotent() {
@@ -1409,11 +1796,16 @@ enum KeyAction {
     Dim(i32),
     Temp(i32),
     Preset(u8),
+    Flash,
+    SyncToggle,
 }
 
 impl KeyAction {
     fn needs_lock(self) -> bool {
-        matches!(self, Self::Toggle | Self::Dim(_) | Self::Temp(_))
+        matches!(
+            self,
+            Self::Toggle | Self::Dim(_) | Self::Temp(_) | Self::Flash
+        )
     }
 
     fn idempotent(self) -> bool {
@@ -1431,6 +1823,8 @@ fn parse_key_action(action: &str, brightness_step: u8) -> Result<KeyAction> {
         "dim-" => Ok(KeyAction::Dim(-i32::from(brightness_step))),
         "temp+" => Ok(KeyAction::Temp(TEMP_STEP as i32)),
         "temp-" => Ok(KeyAction::Temp(-(TEMP_STEP as i32))),
+        "flash" => Ok(KeyAction::Flash),
+        "sync-toggle" => Ok(KeyAction::SyncToggle),
         _ => {
             if let Some(preset) = normalized.strip_prefix("preset:") {
                 let preset = preset
@@ -1543,6 +1937,8 @@ fn apply_key(store: &Store, index: usize, action: &KeyAction) -> Result<()> {
                 })
                 .map_err(|error| device_error(&light.name, error))
         }
+        KeyAction::Flash => Err(coded(2, "flash se maneja fuera de apply_key")),
+        KeyAction::SyncToggle => Err(coded(2, "sync-toggle se maneja fuera de apply_key")),
     }
 }
 
@@ -2150,6 +2546,7 @@ mod tests {
         assert_eq!(parse_key_action("dim+", 10).unwrap(), KeyAction::Dim(10));
         assert_eq!(parse_key_action("dim-", 10).unwrap(), KeyAction::Dim(-10));
         assert_eq!(parse_key_action("temp+", 10).unwrap(), KeyAction::Temp(500));
+        assert_eq!(parse_key_action("flash", 10).unwrap(), KeyAction::Flash);
         assert_eq!(
             parse_key_action("preset:1", 10).unwrap(),
             KeyAction::Preset(1)
@@ -2174,6 +2571,7 @@ mod tests {
         assert!(KeyAction::Toggle.needs_lock());
         assert!(KeyAction::Dim(10).needs_lock());
         assert!(KeyAction::Temp(500).needs_lock());
+        assert!(KeyAction::Flash.needs_lock());
     }
 
     #[test]

@@ -1353,3 +1353,407 @@ fn temp_timeout_sends_exactly_one_set_pilot() {
         .count();
     assert_eq!(set_pilots, 1, "requests: {requests:?}");
 }
+
+fn spawn_alert_server() -> (StopServer, Arc<Mutex<Vec<Value>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_server = Arc::clone(&seen);
+    let server = StopServer::spawn_on(("127.0.0.1", 38899), move |request| {
+        seen_server.lock().unwrap().push(request.clone());
+        match request["method"].as_str() {
+            Some("getPilot") => Some(
+                json!({
+                    "method":"getPilot","env":"pro",
+                    "result":{"mac":"a8bb50fa61f0","state":true,"dimming":40,"r":1,"g":2,"b":3,"rssi":-50}
+                })
+                .to_string(),
+            ),
+            Some("setPilot") => Some(
+                json!({"method":"setPilot","env":"pro","result":{"success":true}}).to_string(),
+            ),
+            _ => None,
+        }
+    });
+    (server, seen)
+}
+
+#[test]
+fn cli_alert_restores_and_quiet_has_no_stdout() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    let (server, seen) = spawn_alert_server();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args([
+            "alert",
+            "--level",
+            "critical",
+            "--duration-ms",
+            "200",
+            "--no-keyboard",
+            "--quiet",
+        ])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    server.finish();
+    let requests = seen.lock().unwrap().clone();
+    let sets: Vec<_> = requests
+        .iter()
+        .filter(|request| request["method"].as_str() == Some("setPilot"))
+        .map(|request| request["params"].clone())
+        .collect();
+    assert!(sets.len() >= 2, "sets: {sets:?}");
+    let restore = sets.last().unwrap();
+    assert_eq!(restore["state"].as_bool(), Some(true));
+    assert_eq!(restore["dimming"].as_u64(), Some(40));
+    assert_eq!(restore["r"].as_u64(), Some(1));
+    assert_eq!(restore["g"].as_u64(), Some(2));
+    assert_eq!(restore["b"].as_u64(), Some(3));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn cli_key_flash_single_pulse_and_restore() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    let (server, seen) = spawn_alert_server();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["key", "flash"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    server.finish();
+    let requests = seen.lock().unwrap().clone();
+    let sets: Vec<_> = requests
+        .iter()
+        .filter(|request| request["method"].as_str() == Some("setPilot"))
+        .map(|request| request["params"].clone())
+        .collect();
+    assert_eq!(sets.len(), 2, "un pulso y un restore: {sets:?}");
+    let restore = &sets[1];
+    assert_eq!(restore["state"].as_bool(), Some(true));
+    assert_eq!(restore["dimming"].as_u64(), Some(40));
+    assert_eq!(restore["r"].as_u64(), Some(1));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+const NOTIFY_CAPTURE: &str = r#"method call time=1.0 sender=:1.2 -> destination=org.freedesktop.Notifications serial=3 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify
+   string "openwiz-test"
+   uint32 0
+   string ""
+   string "openwiz test"
+   string "critical hint"
+   array [
+   ]
+   array [
+      dict entry(
+         string "urgency"
+         variant             byte 2
+      )
+   ]
+   int32 1000"#;
+
+fn watch_fixture() -> (std::path::PathBuf, std::path::PathBuf) {
+    let root = key_fixture();
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("dbus-monitor");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = \"--session\" ] || exit 1\ncase \"$2\" in *Notify*) ;; *) exit 1;; esac\ncat <<'EOF'\n{NOTIFY_CAPTURE}\nEOF\nexec sleep 5\n"
+        ),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    use std::os::unix::fs::PermissionsExt;
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    let openaula = bin.join("openaula");
+    std::fs::write(
+        &openaula,
+        format!(
+            "#!/bin/sh\necho invoked > '{}'\n",
+            root.join("openaula-called").display()
+        ),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&openaula).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&openaula, permissions).unwrap();
+    (root, bin)
+}
+
+#[test]
+fn watch_uses_fake_dbus_monitor() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let (root, bin) = watch_fixture();
+    let (server, seen) = spawn_alert_server();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["watch", "--once", "--no-keyboard", "--quiet"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    server.finish();
+    let requests = seen.lock().unwrap().clone();
+    let sets: Vec<_> = requests
+        .iter()
+        .filter(|request| request["method"].as_str() == Some("setPilot"))
+        .map(|request| request["params"].clone())
+        .collect();
+    assert!(sets.len() >= 2, "pulsos + restore: {sets:?}");
+    let restore = sets.last().unwrap();
+    assert_eq!(restore["r"].as_u64(), Some(1));
+    assert_eq!(restore["g"].as_u64(), Some(2));
+    assert_eq!(restore["b"].as_u64(), Some(3));
+    assert!(!root.join("openaula-called").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn watch_without_dbus_monitor_exits_6() {
+    let root = key_fixture();
+    let empty = root.join("empty-bin");
+    std::fs::create_dir_all(&empty).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["watch", "--once", "--no-keyboard"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .env("PATH", &empty)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(6));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("dbus-monitor"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn write_sync_config(root: &std::path::Path, enabled: bool, reverse: bool) {
+    std::fs::write(
+        root.join("openwiz/config.toml"),
+        format!(
+            "schema_version = 1\n\n[settings]\ntarget = \"all\"\n\n[settings.sync]\nenabled = {enabled}\nreverse = {reverse}\ncolorful = \"dim_only\"\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn write_sync_state(root: &std::path::Path, brightness: u8) -> std::path::PathBuf {
+    let path = root.join("state.json");
+    std::fs::write(
+        &path,
+        json!({
+            "lighting": {
+                "mode": 1, "r": 160, "g": 0, "b": 255,
+                "brightness": brightness, "speed": 2, "direction": 0, "colorful": false
+            },
+            "updated": "2026-11-28T18:47:09-03:00"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn sync_once_applies_mapped_state() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    write_sync_config(&root, true, false);
+    let state = write_sync_state(&root, 3);
+    let (server, seen) = spawn_alert_server();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["sync", "--once", "--quiet"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .env("OPENWIZ_OPENAULA_STATE", &state)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.finish();
+    let requests = seen.lock().unwrap().clone();
+    let sets: Vec<_> = requests
+        .iter()
+        .filter(|request| request["method"].as_str() == Some("setPilot"))
+        .map(|request| request["params"].clone())
+        .collect();
+    assert_eq!(sets.len(), 1, "{sets:?}");
+    assert_eq!(sets[0]["dimming"].as_u64(), Some(60));
+    assert_eq!(sets[0]["r"].as_u64(), Some(160));
+    assert_eq!(sets[0]["b"].as_u64(), Some(255));
+    assert_eq!(sets[0]["state"].as_bool(), Some(true));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn sync_once_disabled_does_not_apply_without_force() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    write_sync_config(&root, false, false);
+    let state = write_sync_state(&root, 5);
+    let (server, seen) = spawn_alert_server();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["sync", "--once", "--quiet"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .env("OPENWIZ_OPENAULA_STATE", &state)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    server.finish();
+    let requests = seen.lock().unwrap().clone();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request["method"].as_str() != Some("setPilot"))
+    );
+
+    let (server, seen) = spawn_alert_server();
+    let forced = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["sync", "--once", "--force", "--quiet"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .env("OPENWIZ_OPENAULA_STATE", &state)
+        .output()
+        .unwrap();
+    assert!(forced.status.success());
+    server.finish();
+    let requests = seen.lock().unwrap().clone();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request["method"].as_str() == Some("setPilot"))
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn sync_once_missing_state_exits_6() {
+    let root = key_fixture();
+    write_sync_config(&root, true, false);
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["sync", "--once", "--quiet"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .env("OPENWIZ_OPENAULA_STATE", root.join("missing-state.json"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(6));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn key_sync_toggle_persists() {
+    let root = key_fixture();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_openwiz"))
+            .args(["key", "sync-toggle"])
+            .env("XDG_CONFIG_HOME", &root)
+            .env("XDG_CACHE_HOME", &root)
+            .output()
+            .unwrap()
+    };
+    assert!(run().status.success());
+    let config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(root.join("openwiz/config.toml")).unwrap())
+            .unwrap();
+    assert_eq!(config["settings"]["sync"]["enabled"].as_bool(), Some(true));
+    assert!(run().status.success());
+    let config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(root.join("openwiz/config.toml")).unwrap())
+            .unwrap();
+    assert_eq!(config["settings"]["sync"]["enabled"].as_bool(), Some(false));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn push_once_invokes_fake_openaula() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    write_sync_config(&root, true, true);
+    let state = write_sync_state(&root, 3);
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let out = root.join("openaula-args.txt");
+    let script = bin.join("openaula");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", out.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    let (server, _seen) = spawn_alert_server();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["sync", "--once", "--reverse", "--quiet"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .env("OPENWIZ_OPENAULA_STATE", &state)
+        .env("PATH", &bin)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.finish();
+    let args = std::fs::read_to_string(&out).unwrap();
+    assert!(args.contains("light"), "{args}");
+    assert!(args.contains("--mode"), "{args}");
+    assert!(args.contains("--color"), "{args}");
+    assert!(args.contains("1,2,3"), "{args}");
+    assert!(args.contains("--brightness"), "{args}");
+    assert!(args.contains("2"), "{args}");
+    let _ = std::fs::remove_dir_all(root);
+}

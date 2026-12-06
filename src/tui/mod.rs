@@ -22,8 +22,10 @@ use crossterm::{
 use ratatui::{Terminal, backend::CrosstermBackend};
 
 use crate::{
+    alerts::{self, AlertSpec, Level, Pattern, UdpAlertIo},
     discovery::{self, DiscoverOptions, DiscoveredLight},
     engine::{Engine, EngineLight, EngineSettings, Event, LightState},
+    keyboard,
     proto::PORT,
     store::{Light, Store, suggested_name},
     target::{self, Target},
@@ -66,6 +68,8 @@ pub fn run(store: &mut Store) -> Result<()> {
     }
 
     let mut app = App::new(lights, meta);
+    app.set_sync_enabled(store.config.settings.sync.enabled);
+    app.set_keyboard_ok(keyboard_status_ok());
     apply_initial_target(store, &mut app);
     let settings = EngineSettings {
         request_timeout: Duration::from_millis(700),
@@ -122,13 +126,23 @@ fn ui_loop(
 ) -> Result<()> {
     let mut quit = false;
     let mut discovery_rx: Option<Receiver<Result<Vec<DiscoveredLight>, String>>> = None;
+    let mut flash_rx: Option<Receiver<Result<(), String>>> = None;
+    let mut last_keyboard_check = Instant::now();
     while !quit {
         if event::poll(Duration::from_millis(100))?
             && let CrosstermEvent::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
             let action = keys::map_key(key, app.ui_mode());
-            handle_action(action, app, engine, store, &mut quit, &mut discovery_rx)?;
+            handle_action(
+                action,
+                app,
+                engine,
+                store,
+                &mut quit,
+                &mut discovery_rx,
+                &mut flash_rx,
+            )?;
         }
 
         while let Ok(event) = events.try_recv() {
@@ -151,6 +165,25 @@ fn ui_loop(
                     discovery_rx = None;
                 }
             }
+        }
+
+        if let Some(receiver) = &flash_rx {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    app.finish_flash(result);
+                    flash_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    app.finish_flash(Err("el thread de flash terminó sin resultado".to_string()));
+                    flash_rx = None;
+                }
+            }
+        }
+
+        if last_keyboard_check.elapsed() >= Duration::from_secs(10) {
+            app.set_keyboard_ok(keyboard_status_ok());
+            last_keyboard_check = Instant::now();
         }
 
         if let Some(values) = app.take_due_brightness(Instant::now()) {
@@ -177,6 +210,7 @@ fn handle_action(
     store: &mut Store,
     quit: &mut bool,
     discovery_rx: &mut Option<Receiver<Result<Vec<DiscoveredLight>, String>>>,
+    flash_rx: &mut Option<Receiver<Result<(), String>>>,
 ) -> Result<()> {
     match action {
         Action::Quit => *quit = true,
@@ -239,8 +273,22 @@ fn handle_action(
                 });
             }
         }
-        Action::Flash => app.stub("flash"),
-        Action::Sync => app.stub("sync"),
+        Action::Flash => {
+            if !app.flash_pending
+                && let Some(receiver) = start_flash(store, app)
+            {
+                *flash_rx = Some(receiver);
+            }
+        }
+        Action::Sync => {
+            app.toggle_sync(store);
+        }
+        Action::SyncPerLight => {
+            // TODO: sync por luz requiere un flag enabled por Light en el store.
+            let message = "sync por luz: próximamente".to_string();
+            app.toast = Some(message.clone());
+            app.push_log(message);
+        }
         Action::Log => {
             app.toggle_logs();
             app.push_log("log".to_string());
@@ -463,6 +511,68 @@ fn persist_discovered(store: &mut Store, app: &mut App, entry: &DiscoveredEntry)
         ));
     }
     Ok(())
+}
+
+fn keyboard_status_ok() -> bool {
+    keyboard::keyboard_status()
+        .map(|status| status.available && status.connected)
+        .unwrap_or(false)
+}
+
+fn start_flash(store: &Store, app: &mut App) -> Option<Receiver<Result<(), String>>> {
+    let target_macs = app.target_macs();
+    let mut addrs = HashMap::new();
+    let mut lights = Vec::new();
+    for mac in &target_macs {
+        let Some(light) = store.lights.lights.iter().find(|light| light.mac == *mac) else {
+            continue;
+        };
+        let Some(ip) = light
+            .last_ip
+            .as_deref()
+            .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+        else {
+            continue;
+        };
+        addrs.insert(mac.clone(), SocketAddr::new(ip.into(), PORT));
+        lights.push((mac.clone(), light.name.clone()));
+    }
+    if !app.begin_flash() {
+        return None;
+    }
+    if addrs.is_empty() {
+        app.finish_flash(Err("sin luces con IP para flash".to_string()));
+        return None;
+    }
+    let spec = AlertSpec {
+        level: Level::Info,
+        pattern: Some(Pattern::Pulse),
+        color: None,
+        duration: Some(Duration::from_millis(300)),
+        keyboard: true,
+    };
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let io = UdpAlertIo::new(addrs, Duration::from_millis(700), 0);
+        let keyboard_handle = if keyboard::available() {
+            Some(thread::spawn(|| {
+                keyboard::flash((0x38, 0xBD, 0xF8), Duration::from_millis(300))
+            }))
+        } else {
+            None
+        };
+        let outcome = alerts::run(&spec, &lights, &io);
+        if let Some(handle) = keyboard_handle {
+            let _ = handle.join();
+        }
+        let result = if outcome.pulsed.is_empty() {
+            Err("ninguna luz respondió al flash".to_string())
+        } else {
+            Ok(())
+        };
+        let _ = sender.send(result);
+    });
+    Some(receiver)
 }
 
 fn handle_engine_event(app: &mut App, event: Event) {

@@ -3,13 +3,17 @@
 //! La biblioteca existe para poder probar el cliente de protocolo, el store y
 //! la resolución de targets sin lanzar el binario.
 
+pub mod alerts;
 pub mod cli;
+pub mod dbus;
 pub mod discovery;
 pub mod engine;
+pub mod keyboard;
 pub mod lock;
 pub mod proto;
 pub mod scenes;
 pub mod store;
+pub mod sync;
 pub mod target;
 pub mod tui;
 

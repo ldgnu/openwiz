@@ -182,6 +182,7 @@ pub struct Settings {
     pub target: String,
     pub hotkey_brightness_step: u8,
     pub alert: AlertDefaults,
+    pub sync: SyncSettings,
 }
 
 impl Default for Settings {
@@ -190,6 +191,7 @@ impl Default for Settings {
             target: DEFAULT_TARGET.to_string(),
             hotkey_brightness_step: DEFAULT_BRIGHTNESS_STEP,
             alert: AlertDefaults::default(),
+            sync: SyncSettings::default(),
         }
     }
 }
@@ -209,6 +211,25 @@ impl Default for AlertDefaults {
             color: "#ff0000".to_string(),
             temp: 3000,
             dimming: 100,
+        }
+    }
+}
+
+/// Sincronización con el teclado AULA/openaula.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SyncSettings {
+    pub enabled: bool,
+    pub reverse: bool,
+    pub colorful: String,
+}
+
+impl Default for SyncSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            reverse: false,
+            colorful: "dim_only".to_string(),
         }
     }
 }

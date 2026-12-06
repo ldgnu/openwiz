@@ -138,6 +138,22 @@ impl Engine {
         self.send_desired(macs, Desired::Scene(scene));
     }
 
+    /// Agrega una luz en caliente o actualiza name/addr si la MAC ya existe.
+    pub fn add_light(&self, light: EngineLight) {
+        let _ = self
+            .commands
+            .send(CoordinatorMessage::Command(Command::AddLight(light)));
+    }
+
+    /// Quita una luz y detiene su worker.
+    pub fn remove_light(&self, mac: &str) {
+        let _ = self
+            .commands
+            .send(CoordinatorMessage::Command(Command::RemoveLight(
+                mac.to_string(),
+            )));
+    }
+
     /// Fuerza una lectura de estado de todas las luces (baja prioridad).
     pub fn refresh_all(&self) {
         let _ = self
@@ -216,6 +232,8 @@ impl Drop for Engine {
 
 enum Command {
     User { macs: Vec<String>, desired: Desired },
+    AddLight(EngineLight),
+    RemoveLight(String),
     RefreshAll,
     Snapshot(Sender<Vec<LightState>>),
     Shutdown(Sender<io::Result<()>>),
@@ -238,6 +256,7 @@ enum WorkerReport {
 }
 
 struct WorkerHandle {
+    addr: SocketAddr,
     high: SyncSender<Desired>,
     low: SyncSender<()>,
     kick: Sender<()>,
@@ -251,7 +270,7 @@ fn coordinator(
     event_tx: Sender<Event>,
     worker_tx: Sender<CoordinatorMessage>,
 ) {
-    let order: Vec<String> = lights.iter().map(|light| light.mac.clone()).collect();
+    let mut order: Vec<String> = lights.iter().map(|light| light.mac.clone()).collect();
     let mut states: HashMap<String, LightState> = HashMap::new();
     for light in &lights {
         states.insert(
@@ -311,6 +330,57 @@ fn coordinator(
                         let _ = worker.kick.send(());
                     }
                 }
+            }
+            Ok(CoordinatorMessage::Command(Command::AddLight(light))) => {
+                let mac = light.mac.clone();
+                if let Some(state) = states.get_mut(&mac) {
+                    state.name = light.name.clone();
+                } else {
+                    states.insert(
+                        mac.clone(),
+                        LightState {
+                            mac: mac.clone(),
+                            name: light.name.clone(),
+                            desired: None,
+                            confirmed: None,
+                            pending: false,
+                            online: false,
+                            last_error: None,
+                            rssi: None,
+                        },
+                    );
+                    order.push(mac.clone());
+                }
+
+                let needs_worker = workers
+                    .get(&mac)
+                    .map(|worker| worker.addr != light.addr)
+                    .unwrap_or(true);
+                if needs_worker {
+                    if let Some(old) = workers.remove(&mac) {
+                        let _ = stop_workers(HashMap::from([(mac.clone(), old)]));
+                    }
+                    let worker = spawn_worker(light, &settings, worker_tx.clone());
+                    if let Some(state) = states.get(&mac)
+                        && state.pending
+                        && let Some(desired) = state.desired
+                    {
+                        let _ = worker.high.send(desired);
+                        let _ = worker.kick.send(());
+                    }
+                    workers.insert(mac.clone(), worker);
+                }
+                if let Some(state) = states.get(&mac) {
+                    let _ = event_tx.send(Event::LightUpdated(state.clone()));
+                }
+            }
+            Ok(CoordinatorMessage::Command(Command::RemoveLight(mac))) => {
+                if let Some(worker) = workers.remove(&mac) {
+                    let _ = stop_workers(HashMap::from([(mac.clone(), worker)]));
+                }
+                states.remove(&mac);
+                order.retain(|known| known != &mac);
+                let _ = event_tx.send(Event::Log(format!("luz removida: {mac}")));
             }
             Ok(CoordinatorMessage::Command(Command::RefreshAll)) => {
                 refresh_workers(&workers);
@@ -418,12 +488,14 @@ fn spawn_worker(
     let timeout = settings.request_timeout;
     let retries = settings.retries;
     let coalesce = settings.coalesce;
+    let addr = light.addr;
     let handle = thread::spawn(move || {
         worker_loop(
             light, timeout, retries, coalesce, high_rx, low_rx, kick_rx, result_tx,
         )
     });
     WorkerHandle {
+        addr,
         high: high_tx,
         low: low_tx,
         kick: kick_tx,

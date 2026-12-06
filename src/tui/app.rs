@@ -9,7 +9,7 @@ use crate::{
     discovery::DiscoveredLight,
     engine::{Desired, LightState},
     scenes::SCENES,
-    store::{Capabilities, Light},
+    store::{Capabilities, Light, Store},
     tui::keys::UiMode,
 };
 
@@ -186,6 +186,9 @@ pub struct App {
     pub temp_mode: bool,
     pub toast: Option<String>,
     pub modal: Modal,
+    pub flash_pending: bool,
+    pub sync_enabled: bool,
+    pub keyboard_ok: bool,
     filter_before: String,
     pending_brightness: Option<(Vec<(String, u8)>, Instant)>,
     target_pending: Option<(TargetKind, Instant)>,
@@ -207,6 +210,9 @@ impl App {
             temp_mode: false,
             toast: None,
             modal: Modal::None,
+            flash_pending: false,
+            sync_enabled: false,
+            keyboard_ok: false,
             filter_before: String::new(),
             pending_brightness: None,
             target_pending: None,
@@ -469,10 +475,68 @@ impl App {
         self.logs_visible = !self.logs_visible;
     }
 
-    pub fn stub(&mut self, name: &str) {
-        let message = format!("{name}: pendiente M2b2");
+    pub fn set_sync_enabled(&mut self, enabled: bool) {
+        self.sync_enabled = enabled;
+    }
+
+    pub fn set_keyboard_ok(&mut self, ok: bool) {
+        self.keyboard_ok = ok;
+    }
+
+    pub fn toggle_sync(&mut self, store: &mut Store) -> bool {
+        let previous = store.config.settings.sync.enabled;
+        let desired = !previous;
+        store.config.settings.sync.enabled = desired;
+        if let Err(error) = store.save_config() {
+            store.config.settings.sync.enabled = previous;
+            let message = format!("sync: no se pudo guardar: {error}");
+            self.toast = Some(message.clone());
+            self.push_log(message);
+            return false;
+        }
+        self.sync_enabled = desired;
+        let mut message = format!("sync {}", if desired { "ON" } else { "OFF" });
+        if !self.keyboard_ok {
+            message.push_str(" · teclado no disponible");
+        }
         self.toast = Some(message.clone());
         self.push_log(message);
+        true
+    }
+
+    pub fn begin_flash(&mut self) -> bool {
+        if self.flash_pending {
+            return false;
+        }
+        self.flash_pending = true;
+        self.toast = Some("flash enviado…".to_string());
+        self.push_log("flash enviado…".to_string());
+        true
+    }
+
+    pub fn finish_flash(&mut self, result: Result<(), String>) {
+        self.flash_pending = false;
+        match result {
+            Ok(()) => {
+                self.toast = Some("flash enviado".to_string());
+                self.push_log("flash enviado".to_string());
+            }
+            Err(error) => {
+                let message = format!("flash: {error}");
+                self.toast = Some(message.clone());
+                self.push_log(message);
+            }
+        }
+    }
+
+    pub fn flash_once<F>(&mut self, runner: F)
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
+        if self.begin_flash() {
+            let result = runner();
+            self.finish_flash(result);
+        }
     }
 
     pub fn toggle_power(&mut self) -> Vec<(String, bool)> {
@@ -1281,5 +1345,54 @@ mod tests {
         let added = app.discovery_add_selected().unwrap();
         assert_eq!(added.mac, "a8bb50fa61f9");
         assert!(app.discovery_add_all_new().is_empty());
+    }
+    #[test]
+    fn flash_action_calls_runner_once_and_clears_pending() {
+        let mut app = app();
+        let calls = std::cell::Cell::new(0);
+        app.flash_once(|| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert_eq!(calls.get(), 1);
+        assert!(!app.flash_pending);
+        assert!(app.log.iter().any(|line| line.contains("flash enviado")));
+
+        app.flash_pending = true;
+        app.flash_once(|| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert_eq!(calls.get(), 1, "un flash en curso se ignora");
+        app.flash_pending = false;
+
+        app.flash_once(|| Err("sin red".to_string()));
+        assert_eq!(calls.get(), 1);
+        assert!(!app.flash_pending);
+        assert!(app.log.iter().any(|line| line.contains("flash: sin red")));
+    }
+
+    #[test]
+    fn sync_toggle_persists() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("openwiz-tui-sync-{nonce}"));
+        let paths = crate::store::Paths::new(root.join("config"), root.join("cache"));
+        let mut store = crate::store::Store::load_from(paths.clone()).unwrap();
+        let mut app = app();
+        app.set_keyboard_ok(true);
+
+        assert!(app.toggle_sync(&mut store));
+        assert!(app.sync_enabled);
+        let loaded = crate::store::Store::load_from(paths.clone()).unwrap();
+        assert!(loaded.config.settings.sync.enabled);
+
+        assert!(app.toggle_sync(&mut store));
+        assert!(!app.sync_enabled);
+        let loaded = crate::store::Store::load_from(paths.clone()).unwrap();
+        assert!(!loaded.config.settings.sync.enabled);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
