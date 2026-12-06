@@ -1,17 +1,20 @@
 #!/bin/sh
 # Instala/actualiza el bloque de openwiz en ~/.config/sway/config.
-# Uso: install-sway.sh [--dry-run] [--remove]
+# Uso: install-sway.sh [--dry-run] [--remove] [--with-bg]
+# WITH_BG=1 equivale a --with-bg y deja el exec_always del watcher activo.
 # No usa systemd. No requiere root.
 set -u
 
 CONFIG="${SWAY_CONFIG:-$HOME/.config/sway/config}"
 MODE=apply
+WITH_BG="${WITH_BG:-0}"
 for arg in "$@"; do
     case "$arg" in
         --dry-run) MODE=dry-run ;;
         --remove) MODE=remove ;;
+        --with-bg) WITH_BG=1 ;;
         -h|--help)
-            echo "uso: $0 [--dry-run] [--remove]"
+            echo "uso: $0 [--dry-run] [--remove] [--with-bg]"
             exit 0
             ;;
         *)
@@ -20,6 +23,10 @@ for arg in "$@"; do
             ;;
     esac
 done
+case "$WITH_BG" in
+    1|true|TRUE|yes|YES|on|ON) WITH_BG=1 ;;
+    *) WITH_BG=0 ;;
+esac
 
 # Resolver el binario: Sway no garantiza ~/.local/bin en PATH.
 OPENWIZ_BIN="${OPENWIZ_BIN:-$HOME/.local/bin/openwiz}"
@@ -54,7 +61,13 @@ bindsym \$mod+\$alt+f exec --no-startup-id $OPENWIZ_BIN key flash
 bindsym \$mod+\$alt+Return exec --no-startup-id foot -a openwiz -e $OPENWIZ_BIN
 bindsym --whole-window \$mod+\$alt+button4 exec --no-startup-id $OPENWIZ_BIN --quiet dim +2
 bindsym --whole-window \$mod+\$alt+button5 exec --no-startup-id $OPENWIZ_BIN --quiet dim -2
-# exec_always --no-startup-id $OPENWIZ_BG_BIN   # activar cuando se habiliten alertas/sync (el dueño pidió no encender la luz hasta mañana)
+OPENWIZ_BLOCK
+    if [ "$WITH_BG" = 1 ]; then
+        printf 'exec_always --no-startup-id %s\n' "$OPENWIZ_BG_BIN"
+    else
+        printf '# exec_always --no-startup-id %s   # activar cuando se habiliten alertas/sync (el dueño pidió no encender la luz hasta mañana)\n' "$OPENWIZ_BG_BIN"
+    fi
+    cat <<'OPENWIZ_BLOCK'
 # <<< openwiz <<<
 OPENWIZ_BLOCK
 }
