@@ -1,0 +1,22 @@
+[package]
+name = "openwiz"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Control de luces WiZ por UDP desde la terminal"
+license = "MIT"
+repository = "https://github.com/ldgnu/openwiz"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+
+[profile.release]
+lto = "thin"
+strip = true
+panic = "abort"
