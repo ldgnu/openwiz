@@ -1,0 +1,10 @@
+# Artefactos de dpkg-buildpackage (en builds locales dentro de este dir)
+/.debhelper/
+/files
+/openwiz/
+/tmp/
+/*.deb
+/*.dsc
+/*.changes
+/*.buildinfo
+/*.tar.*

@@ -1,0 +1,35 @@
+#!/usr/bin/make -f
+# Reglas de Debian/Ubuntu para openwiz.
+#
+# Se compila desde fuente con cargo y se instala a mano; no usamos dh-cargo
+# para mantener las Build-Depends mínimas (debhelper-compat, cargo, rustc).
+# El binario enlaza contra la libc del sistema (${shlibs:Depends} lo resuelve).
+# Si querés un binario estático musl, ver docs/PACKAGING.md.
+
+%:
+	dh $@
+
+override_dh_auto_clean:
+	# No borramos target/ durante el build para reutilizar artefactos.
+	:
+
+override_dh_auto_build:
+	cargo build --release --locked
+
+override_dh_auto_test:
+	# Los tests se corren en CI (.github/workflows/ci.yml); acá evitamos
+	# depender de red o del entorno del runner.
+	:
+
+override_dh_auto_install:
+	install -Dm755 target/release/openwiz \
+		debian/openwiz/usr/bin/openwiz
+	install -Dm755 scripts/openwiz-bg.sh \
+		debian/openwiz/usr/bin/openwiz-bg.sh
+	install -Dm755 scripts/install-sway.sh \
+		debian/openwiz/usr/share/openwiz/install-sway.sh
+
+override_dh_installdocs:
+	dh_installdocs
+	install -Dm644 docs/PACKAGING.md \
+		debian/openwiz/usr/share/doc/openwiz/PACKAGING.md

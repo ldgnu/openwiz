@@ -1,0 +1,142 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }} tarball
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl tools (x86_64)
+        if: matrix.arch == 'x86_64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Install cross (aarch64)
+        if: matrix.arch == 'aarch64'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Build (native, x86_64 musl)
+        if: matrix.arch == 'x86_64'
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Build (cross, aarch64 musl)
+        if: matrix.arch == 'aarch64'
+        run: cross build --release --locked --target "${{ matrix.target }}"
+
+      - name: Package tarball
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          install -m755 "target/${{ matrix.target }}/release/openwiz" dist/openwiz
+          install -m755 scripts/openwiz-bg.sh scripts/install-sway.sh dist/
+          install -m644 LICENSE dist/
+          tar -czf "openwiz_linux_${{ matrix.arch }}.tar.gz" \
+            -C dist openwiz openwiz-bg.sh install-sway.sh LICENSE
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tarball-${{ matrix.arch }}
+          path: openwiz_linux_${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  deb:
+    name: Build .deb
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential debhelper dpkg-dev fakeroot
+
+      - name: Build binary package
+        run: |
+          set -euo pipefail
+          cp -a packaging/debian debian
+          # -d omite la verificación de Build-Depends: cargo/rustc vienen del
+          # toolchain rustup (stable), no de paquetes apt. debhelper y dpkg-dev
+          # sí se instalan arriba.
+          dpkg-buildpackage -us -uc -b -d
+          mkdir -p dist
+          cp ../openwiz_*.deb dist/
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: dist/*.deb
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs:
+      - build
+      - deb
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect assets and checksums
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          find artifacts -type f \( -name '*.tar.gz' -o -name '*.deb' \) \
+            -exec cp {} release/ \;
+          (
+            cd release
+            # SHA256SUMS cubre los tarballs, que es lo que verifica install.sh.
+            sha256sum *.tar.gz > SHA256SUMS
+          )
+          ls -l release
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: openwiz ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release/*.tar.gz
+            release/*.deb
+            release/SHA256SUMS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

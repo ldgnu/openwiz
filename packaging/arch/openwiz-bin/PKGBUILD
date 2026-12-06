@@ -1,0 +1,35 @@
+# Maintainer: Javier Solis <ldgnu@users.noreply.github.com>
+#
+# Paquete binario: descarga los tarballs publicados en el release de GitHub.
+#
+# `sha256sums_*` está en 'SKIP' a propósito: el release todavía no existe
+# cuando se escribe este archivo. Después de publicar v$pkgver, descargá cada
+# tarball, calculá su SHA-256 y reemplazá el 'SKIP' correspondiente. No
+# publiques este PKGBUILD con hashes inventados. Ver docs/PACKAGING.md.
+pkgname=openwiz-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Control de luces WiZ por UDP desde la terminal (binario precompilado)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/ldgnu/openwiz"
+license=('MIT')
+depends=()
+provides=('openwiz')
+conflicts=('openwiz')
+options=('!strip')
+
+source_x86_64=("openwiz_linux_x86_64.tar.gz::https://github.com/ldgnu/openwiz/releases/download/v$pkgver/openwiz_linux_x86_64.tar.gz")
+source_aarch64=("openwiz_linux_aarch64.tar.gz::https://github.com/ldgnu/openwiz/releases/download/v$pkgver/openwiz_linux_aarch64.tar.gz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+    # El tarball trae los archivos en la raíz, por eso makepkg los extrae
+    # directamente en $srcdir.
+    install -Dm755 "$srcdir/openwiz" "$pkgdir/usr/bin/openwiz"
+    install -Dm755 "$srcdir/openwiz-bg.sh" "$pkgdir/usr/bin/openwiz-bg.sh"
+    install -Dm755 "$srcdir/install-sway.sh" \
+        "$pkgdir/usr/share/openwiz/install-sway.sh"
+    install -Dm644 "$srcdir/LICENSE" \
+        "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

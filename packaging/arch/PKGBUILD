@@ -1,0 +1,45 @@
+# Maintainer: Javier Solis <ldgnu@users.noreply.github.com>
+#
+# Build desde el tarball del tag v$pkgver.
+#
+# `sha256sums` está en 'SKIP' a propósito: el tag todavía no existe cuando se
+# escribe este archivo. Al crear el tag, descargá el tarball, calculá el hash y
+# reemplazá 'SKIP' por ese valor. Ver docs/PACKAGING.md, sección Arch.
+pkgname=openwiz
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Control de luces WiZ por UDP desde la terminal"
+arch=('x86_64' 'aarch64')
+url="https://github.com/ldgnu/openwiz"
+license=('MIT')
+depends=()
+makedepends=('cargo' 'rust')
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/ldgnu/openwiz/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+    cd "$pkgname-$pkgver"
+
+    # Guardá el cache de cargo dentro de $srcdir para no ensuciar el HOME del
+    # usuario que corre makepkg.
+    export CARGO_HOME="${CARGO_HOME:-$srcdir/cargo-home}"
+
+    cargo build --release --locked
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+
+    install -Dm755 target/release/openwiz "$pkgdir/usr/bin/openwiz"
+    install -Dm755 scripts/openwiz-bg.sh "$pkgdir/usr/bin/openwiz-bg.sh"
+    install -Dm755 scripts/install-sway.sh \
+        "$pkgdir/usr/share/openwiz/install-sway.sh"
+
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+    if [[ -f docs/PACKAGING.md ]]; then
+        install -Dm644 docs/PACKAGING.md \
+            "$pkgdir/usr/share/doc/$pkgname/PACKAGING.md"
+    fi
+}

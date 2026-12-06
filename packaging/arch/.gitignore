@@ -1,0 +1,6 @@
+# Artefactos de makepkg (en este dir y en openwiz-bin/)
+src/
+pkg/
+*.pkg.tar.*
+*.tar.gz
+rustc-*.log

@@ -1,0 +1,23 @@
+Source: openwiz
+Section: utils
+Priority: optional
+Maintainer: Javier Solis <ldgnu@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), cargo, rustc
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+Homepage: https://github.com/ldgnu/openwiz
+Vcs-Git: https://github.com/ldgnu/openwiz.git
+Vcs-Browser: https://github.com/ldgnu/openwiz
+
+Package: openwiz
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: control de luces WiZ por UDP desde la terminal
+ openwiz es un cliente de línea de comandos y TUI para controlar luces WiZ
+ por UDP desde la terminal. Descubre las luces de la red local, guarda
+ escenas y presets, y permite integrar atajos con Sway sin depender de
+ systemd.
+ .
+ Incluye openwiz-bg.sh para ejecutar watch y sync en segundo plano con
+ OpenRC, e install-sway.sh para agregar el bloque de atajos a la
+ configuración de Sway.
