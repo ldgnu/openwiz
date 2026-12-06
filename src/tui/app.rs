@@ -6,8 +6,10 @@ use std::{
 };
 
 use crate::{
+    discovery::DiscoveredLight,
     engine::{Desired, LightState},
-    store::Light,
+    scenes::SCENES,
+    store::{Capabilities, Light},
     tui::keys::UiMode,
 };
 
@@ -25,21 +27,28 @@ pub const PRESET_COLORS: [(u8, u8, u8); 9] = [
 
 #[derive(Debug, Clone)]
 pub struct LightMeta {
+    pub id: String,
     pub room: String,
     pub ip: Option<String>,
     pub group: Option<String>,
     pub hidden: bool,
+    pub rgb: bool,
     pub cct_range: Option<[u16; 2]>,
+    pub model: Option<String>,
+    pub fw_version: Option<String>,
 }
-
 impl LightMeta {
     pub fn from_light(light: &Light) -> Self {
         Self {
+            id: light.id.clone(),
             room: light.room.clone(),
             ip: light.last_ip.clone(),
             group: light.group.clone(),
             hidden: light.hidden,
+            rgb: light.capabilities.rgb,
             cct_range: light.capabilities.cct_range,
+            model: light.model.clone(),
+            fw_version: light.fw_version.clone(),
         }
     }
 }
@@ -47,11 +56,15 @@ impl LightMeta {
 impl Default for LightMeta {
     fn default() -> Self {
         Self {
+            id: String::new(),
             room: String::new(),
             ip: None,
             group: None,
             hidden: false,
+            rgb: true,
             cct_range: Some([2200, 6500]),
+            model: None,
+            fw_version: None,
         }
     }
 }
@@ -70,6 +83,94 @@ pub enum TargetKind {
     All,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorChannel {
+    H,
+    S,
+    V,
+}
+
+impl ColorChannel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::H => "H",
+            Self::S => "S",
+            Self::V => "V",
+        }
+    }
+
+    fn next(self, delta: isize) -> Self {
+        match (self, delta >= 0) {
+            (Self::H, true) => Self::S,
+            (Self::S, true) => Self::V,
+            (Self::V, true) => Self::H,
+            (Self::H, false) => Self::V,
+            (Self::S, false) => Self::H,
+            (Self::V, false) => Self::S,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ColorEditor {
+    pub h: u16,
+    pub s: u8,
+    pub v: u8,
+    pub channel: ColorChannel,
+    pub warning: Option<String>,
+}
+
+impl ColorEditor {
+    pub fn rgb(&self) -> (u8, u8, u8) {
+        hsv_to_rgb(self.h, self.s, self.v)
+    }
+
+    pub fn hex(&self) -> String {
+        rgb_hex(self.rgb())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SceneModal {
+    pub index: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct RenameState {
+    pub mac: String,
+    pub id: String,
+    pub input: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredEntry {
+    pub mac: String,
+    pub ip: String,
+    pub model: Option<String>,
+    pub fw_version: Option<String>,
+    pub capabilities: Capabilities,
+    pub known: bool,
+    pub added: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DiscoverState {
+    pub loading: bool,
+    pub error: Option<String>,
+    pub entries: Vec<DiscoveredEntry>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum Modal {
+    None,
+    Color(ColorEditor),
+    Scenes(SceneModal),
+    Rename(RenameState),
+    Discover(DiscoverState),
+}
+
 pub struct App {
     pub lights: Vec<LightState>,
     pub selected: usize,
@@ -84,8 +185,10 @@ pub struct App {
     pub filter_input: bool,
     pub temp_mode: bool,
     pub toast: Option<String>,
+    pub modal: Modal,
     filter_before: String,
     pending_brightness: Option<(Vec<(String, u8)>, Instant)>,
+    target_pending: Option<(TargetKind, Instant)>,
 }
 
 impl App {
@@ -103,14 +206,23 @@ impl App {
             filter_input: false,
             temp_mode: false,
             toast: None,
+            modal: Modal::None,
             filter_before: String::new(),
             pending_brightness: None,
+            target_pending: None,
         };
         app.ensure_selected();
         app
     }
 
     pub fn ui_mode(&self) -> UiMode {
+        match self.modal {
+            Modal::Color(_) => return UiMode::Color,
+            Modal::Scenes(_) => return UiMode::Scenes,
+            Modal::Rename(_) => return UiMode::Rename,
+            Modal::Discover(_) => return UiMode::Discover,
+            Modal::None => {}
+        }
         if self.help {
             UiMode::Help
         } else if self.filter_input {
@@ -218,10 +330,59 @@ impl App {
             TargetKind::Group(_) => TargetKind::All,
             TargetKind::All => TargetKind::ThisLight,
         };
+        self.mark_target_pending();
     }
 
     pub fn target_all(&mut self) {
         self.target = TargetKind::All;
+        self.mark_target_pending();
+    }
+
+    pub fn set_target(&mut self, target: TargetKind) {
+        self.target = target;
+        self.mark_target_pending();
+    }
+
+    pub fn set_target_without_pending(&mut self, target: TargetKind) {
+        self.target = target;
+    }
+
+    fn mark_target_pending(&mut self) {
+        self.target_pending = Some((
+            self.target.clone(),
+            Instant::now() + Duration::from_millis(300),
+        ));
+    }
+
+    pub fn take_due_target(&mut self, now: Instant) -> Option<TargetKind> {
+        let pending = self.target_pending.as_ref()?;
+        if now < pending.1 {
+            return None;
+        }
+        self.target_pending.take().map(|(target, _)| target)
+    }
+
+    pub fn flush_target(&mut self) -> Option<TargetKind> {
+        self.target_pending.take().map(|(target, _)| target)
+    }
+
+    pub fn persist_target(&self, store: &mut crate::store::Store) -> anyhow::Result<()> {
+        store.config.settings.target = self.target_setting();
+        store.save_config()
+    }
+
+    pub fn target_setting(&self) -> String {
+        match &self.target {
+            TargetKind::All => "all".to_string(),
+            TargetKind::Group(group) => format!("group:{group}"),
+            TargetKind::ThisLight => self
+                .selected_state()
+                .map(|light| {
+                    let id = self.meta_for(&light.mac).id;
+                    if id.is_empty() { light.mac.clone() } else { id }
+                })
+                .unwrap_or_else(|| "all".to_string()),
+        }
     }
 
     pub fn target_macs(&self) -> Vec<String> {
@@ -425,6 +586,345 @@ impl App {
         macs.into_iter().map(|mac| (mac, rgb)).collect()
     }
 
+    pub fn close_modal(&mut self) {
+        self.modal = Modal::None;
+    }
+
+    pub fn open_color_editor(&mut self) -> bool {
+        let Some(light) = self.selected_state() else {
+            self.toast = Some("sin luz seleccionada".to_string());
+            return false;
+        };
+        let mac = light.mac.clone();
+        let name = light.name.clone();
+        if !self.meta_for(&mac).rgb {
+            self.toast = Some(format!("{name}: sin soporte RGB"));
+            return false;
+        }
+        let (h, s, v, warning) = match light.confirmed.as_ref().and_then(|pilot| pilot.rgb()) {
+            Some(rgb) => {
+                let (h, s, v) = rgb_to_hsv(rgb.0, rgb.1, rgb.2);
+                (h, s, v, None)
+            }
+            None => (
+                30,
+                50,
+                100,
+                Some("sin RGB confirmado; HSV inicial 30/50/100".to_string()),
+            ),
+        };
+        self.modal = Modal::Color(ColorEditor {
+            h,
+            s,
+            v,
+            channel: ColorChannel::H,
+            warning,
+        });
+        true
+    }
+
+    pub fn color_editor(&self) -> Option<&ColorEditor> {
+        match &self.modal {
+            Modal::Color(editor) => Some(editor),
+            _ => None,
+        }
+    }
+
+    pub fn color_adjust(&mut self, delta: i32) {
+        if let Modal::Color(editor) = &mut self.modal {
+            match editor.channel {
+                ColorChannel::H => {
+                    editor.h = (i32::from(editor.h) + delta).rem_euclid(360) as u16;
+                }
+                ColorChannel::S => {
+                    editor.s = (i32::from(editor.s) + delta).clamp(0, 100) as u8;
+                }
+                ColorChannel::V => {
+                    editor.v = (i32::from(editor.v) + delta).clamp(0, 100) as u8;
+                }
+            }
+        }
+    }
+
+    pub fn color_next_channel(&mut self, delta: isize) {
+        if let Modal::Color(editor) = &mut self.modal {
+            editor.channel = editor.channel.next(delta);
+        }
+    }
+
+    pub fn color_reset(&mut self) {
+        if let Modal::Color(editor) = &mut self.modal {
+            editor.h = 0;
+            editor.s = 100;
+            editor.v = 100;
+        }
+    }
+
+    pub fn color_apply(&mut self) -> Option<(Vec<String>, (u8, u8, u8))> {
+        let Modal::Color(editor) = &self.modal else {
+            return None;
+        };
+        let rgb = editor.rgb();
+        let macs = self.target_macs();
+        for mac in &macs {
+            self.set_desired(mac, Desired::Color(rgb.0, rgb.1, rgb.2));
+        }
+        self.modal = Modal::None;
+        Some((macs, rgb))
+    }
+
+    pub fn open_scenes(&mut self) -> bool {
+        let Some(light) = self.selected_state() else {
+            self.toast = Some("sin luz seleccionada".to_string());
+            return false;
+        };
+        let current = light
+            .confirmed
+            .as_ref()
+            .and_then(|pilot| pilot.scene_id)
+            .unwrap_or(0);
+        let index = SCENES
+            .iter()
+            .position(|(id, _)| u32::from(*id) == current)
+            .unwrap_or(0);
+        self.modal = Modal::Scenes(SceneModal { index });
+        true
+    }
+
+    pub fn scene_modal(&self) -> Option<&SceneModal> {
+        match &self.modal {
+            Modal::Scenes(modal) => Some(modal),
+            _ => None,
+        }
+    }
+
+    pub fn scene_move(&mut self, dx: isize, dy: isize) {
+        if let Modal::Scenes(modal) = &mut self.modal {
+            let row = modal.index / 8;
+            let column = modal.index % 8;
+            let column = (column as isize + dx).rem_euclid(8) as usize;
+            let row = (row as isize + dy).rem_euclid(4) as usize;
+            modal.index = row * 8 + column;
+        }
+    }
+
+    pub fn selected_scene(&self) -> Option<(u8, &'static str)> {
+        let modal = self.scene_modal()?;
+        SCENES.get(modal.index).copied()
+    }
+
+    pub fn scene_apply(&mut self) -> Option<(Vec<String>, u8)> {
+        let (scene, _) = self.selected_scene()?;
+        let macs = self.target_macs();
+        for mac in &macs {
+            self.set_desired(mac, Desired::Scene(scene));
+        }
+        self.modal = Modal::None;
+        Some((macs, scene))
+    }
+
+    pub fn open_rename(&mut self) -> bool {
+        let Some(light) = self.selected_state() else {
+            self.toast = Some("sin luz seleccionada".to_string());
+            return false;
+        };
+        let meta = self.meta_for(&light.mac);
+        self.modal = Modal::Rename(RenameState {
+            mac: light.mac.clone(),
+            id: meta.id,
+            input: light.name.clone(),
+            error: None,
+        });
+        true
+    }
+
+    pub fn rename_state(&self) -> Option<&RenameState> {
+        match &self.modal {
+            Modal::Rename(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    pub fn rename_push(&mut self, character: char) {
+        if let Modal::Rename(state) = &mut self.modal {
+            state.input.push(character);
+            state.error = None;
+        }
+    }
+
+    pub fn rename_backspace(&mut self) {
+        if let Modal::Rename(state) = &mut self.modal {
+            state.input.pop();
+            state.error = None;
+        }
+    }
+
+    pub fn rename_candidate(&mut self) -> Result<(String, String), String> {
+        let Modal::Rename(state) = &self.modal else {
+            return Err("no hay rename abierto".to_string());
+        };
+        let mac = state.mac.clone();
+        let input = state.input.clone();
+        match self.validate_rename_input(&input, &mac) {
+            Ok(name) => {
+                if let Modal::Rename(state) = &mut self.modal {
+                    state.input = name.clone();
+                    state.error = None;
+                }
+                Ok((mac, name))
+            }
+            Err(error) => {
+                if let Modal::Rename(state) = &mut self.modal {
+                    state.error = Some(error.clone());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub fn validate_rename_input(&self, input: &str, mac: &str) -> Result<String, String> {
+        if input.chars().any(char::is_control) {
+            return Err("el nombre no puede contener caracteres de control".to_string());
+        }
+        let name = input.trim();
+        if name.is_empty() {
+            return Err("el nombre no puede estar vacío".to_string());
+        }
+        if name.chars().count() > 40 {
+            return Err("el nombre no puede superar los 40 caracteres".to_string());
+        }
+        let lower = name.to_lowercase();
+        if self
+            .lights
+            .iter()
+            .any(|light| light.mac != mac && light.name.to_lowercase() == lower)
+        {
+            return Err(format!("ya existe una luz llamada «{name}»"));
+        }
+        Ok(name.to_string())
+    }
+
+    pub fn apply_rename(&mut self, name: &str) {
+        if let Modal::Rename(state) = &self.modal
+            && let Some(light) = self.lights.iter_mut().find(|light| light.mac == state.mac)
+        {
+            light.name = name.to_string();
+        }
+        self.modal = Modal::None;
+    }
+
+    pub fn toggle_hidden(&mut self) -> Option<(String, bool)> {
+        let mac = self.selected_mac()?;
+        let hidden = {
+            let meta = self.meta.entry(mac.clone()).or_default();
+            meta.hidden = !meta.hidden;
+            meta.hidden
+        };
+        self.toast = Some(if hidden {
+            "oculta · h para deshacer".to_string()
+        } else {
+            "visible".to_string()
+        });
+        self.ensure_selected();
+        Some((mac, hidden))
+    }
+
+    pub fn begin_discovery(&mut self) {
+        self.modal = Modal::Discover(DiscoverState {
+            loading: true,
+            ..Default::default()
+        });
+    }
+
+    pub fn set_discovery_results(&mut self, found: Vec<DiscoveredLight>) {
+        let mut entries: Vec<DiscoveredEntry> = found
+            .into_iter()
+            .map(|light| {
+                let model = light.model_name().trim().to_string();
+                DiscoveredEntry {
+                    mac: light.mac.clone(),
+                    ip: light.ip.to_string(),
+                    model: (!model.is_empty()).then_some(model),
+                    fw_version: light.fw_version().map(str::to_string),
+                    capabilities: light.capabilities(),
+                    known: self.lights.iter().any(|known| known.mac == light.mac),
+                    added: false,
+                }
+            })
+            .collect();
+        entries.sort_by(|left, right| {
+            left.known
+                .cmp(&right.known)
+                .then_with(|| left.ip.cmp(&right.ip))
+        });
+        if let Modal::Discover(state) = &mut self.modal {
+            state.loading = false;
+            state.error = None;
+            state.entries = entries;
+            state.selected = 0;
+        }
+    }
+
+    pub fn set_discovery_error(&mut self, error: String) {
+        if let Modal::Discover(state) = &mut self.modal {
+            state.loading = false;
+            state.error = Some(error);
+        }
+    }
+
+    pub fn discovery_state(&self) -> Option<&DiscoverState> {
+        match &self.modal {
+            Modal::Discover(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    pub fn discovery_move(&mut self, delta: isize) {
+        if let Modal::Discover(state) = &mut self.modal
+            && !state.entries.is_empty()
+        {
+            let next = (state.selected as isize + delta)
+                .clamp(0, state.entries.len().saturating_sub(1) as isize)
+                as usize;
+            state.selected = next;
+        }
+    }
+
+    pub fn discovery_add_selected(&mut self) -> Option<DiscoveredEntry> {
+        let Modal::Discover(state) = &mut self.modal else {
+            return None;
+        };
+        let entry = state.entries.get_mut(state.selected)?;
+        if entry.added {
+            return None;
+        }
+        entry.added = true;
+        Some(entry.clone())
+    }
+
+    pub fn discovery_add_all_new(&mut self) -> Vec<DiscoveredEntry> {
+        let Modal::Discover(state) = &mut self.modal else {
+            return Vec::new();
+        };
+        let mut added = Vec::new();
+        for entry in &mut state.entries {
+            if !entry.known && !entry.added {
+                entry.added = true;
+                added.push(entry.clone());
+            }
+        }
+        added
+    }
+
+    pub fn add_light_state(&mut self, light: LightState, meta: LightMeta) {
+        self.meta.insert(light.mac.clone(), meta);
+        self.lights.push(light);
+    }
+
+    pub fn update_meta(&mut self, mac: &str, meta: LightMeta) {
+        self.meta.insert(mac.to_string(), meta);
+    }
+
     pub fn apply_light_state(&mut self, state: LightState) {
         if let Some(existing) = self.lights.iter_mut().find(|light| light.mac == state.mac) {
             *existing = state;
@@ -458,6 +958,59 @@ impl App {
     }
 }
 
+pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
+    let r = f32::from(r) / 255.0;
+    let g = f32::from(g) / 255.0;
+    let b = f32::from(b) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let mut h = if delta == 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * (((g - b) / delta) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+    if h < 0.0 {
+        h += 360.0;
+    }
+    let s = if max == 0.0 { 0.0 } else { delta / max };
+    (
+        (h.round() as i32).rem_euclid(360) as u16,
+        (s * 100.0).round() as u8,
+        (max * 100.0).round() as u8,
+    )
+}
+
+pub fn hsv_to_rgb(h: u16, s: u8, v: u8) -> (u8, u8, u8) {
+    let h = f32::from(h % 360);
+    let s = f32::from(s.min(100)) / 100.0;
+    let v = f32::from(v.min(100)) / 100.0;
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match h {
+        h if h < 60.0 => (c, x, 0.0),
+        h if h < 120.0 => (x, c, 0.0),
+        h if h < 180.0 => (0.0, c, x),
+        h if h < 240.0 => (0.0, x, c),
+        h if h < 300.0 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (
+        ((r + m) * 255.0).round() as u8,
+        ((g + m) * 255.0).round() as u8,
+        ((b + m) * 255.0).round() as u8,
+    )
+}
+
+pub fn rgb_hex((r, g, b): (u8, u8, u8)) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
 pub fn preset_rgb(number: u8) -> Option<(u8, u8, u8)> {
     number
         .checked_sub(1)
@@ -484,11 +1037,15 @@ mod tests {
 
     fn meta(group: Option<&str>, room: &str) -> LightMeta {
         LightMeta {
+            id: "test".to_string(),
             room: room.to_string(),
             ip: None,
             group: group.map(str::to_string),
             hidden: false,
+            rgb: true,
             cct_range: Some([2200, 6500]),
+            model: None,
+            fw_version: None,
         }
     }
 
@@ -565,5 +1122,164 @@ mod tests {
         assert_eq!(app.plan_temp(100)[0].1, 6500);
         app.lights[0].desired = Some(Desired::Temp(2210));
         assert_eq!(app.plan_temp(-100)[0].1, 2200);
+    }
+
+    #[test]
+    fn hsv_clamps_resets_and_formats_hex() {
+        let mut app = app();
+        app.lights[0].confirmed = Some(crate::proto::Pilot {
+            r: Some(255),
+            g: Some(0),
+            b: Some(0),
+            ..Default::default()
+        });
+        assert!(app.open_color_editor());
+        let editor = app.color_editor().unwrap();
+        assert_eq!((editor.h, editor.s, editor.v), (0, 100, 100));
+        assert_eq!(editor.hex(), "#FF0000");
+        if let Modal::Color(editor) = &mut app.modal {
+            editor.h = 359;
+            editor.s = 100;
+            editor.v = 0;
+        }
+        app.color_adjust(2);
+        app.color_adjust(-50);
+        assert_eq!(app.color_editor().unwrap().v, 0);
+        app.color_next_channel(1);
+        assert_eq!(app.color_editor().unwrap().channel, ColorChannel::S);
+        app.color_reset();
+        let editor = app.color_editor().unwrap();
+        assert_eq!((editor.h, editor.s, editor.v), (0, 100, 100));
+        assert_eq!(hsv_to_rgb(0, 100, 100), (255, 0, 0));
+        assert_eq!(rgb_to_hsv(255, 0, 0), (0, 100, 100));
+    }
+
+    #[test]
+    fn color_modal_respects_rgb_capability() {
+        let mut app = app();
+        app.meta.get_mut("a8bb50fa61f0").unwrap().rgb = false;
+        assert!(!app.open_color_editor());
+        assert!(app.toast.as_deref().unwrap_or("").contains("RGB"));
+    }
+
+    #[test]
+    fn scene_grid_navigates_and_selects() {
+        let mut app = app();
+        app.lights[0].confirmed = Some(crate::proto::Pilot {
+            scene_id: Some(11),
+            ..Default::default()
+        });
+        assert!(app.open_scenes());
+        assert_eq!(app.scene_modal().unwrap().index, 10);
+        app.scene_move(1, 0);
+        assert_eq!(app.scene_modal().unwrap().index, 11);
+        assert_eq!(app.selected_scene().unwrap().0, 12);
+        app.scene_move(-1, -1);
+        assert_eq!(app.scene_modal().unwrap().index, 2);
+        assert_eq!(app.selected_scene().unwrap().1, "Sunset");
+    }
+
+    #[test]
+    fn rename_validates_unicode_and_length() {
+        let mut app = app();
+        assert!(app.open_rename());
+        assert!(app.validate_rename_input("Nuevo", "a8bb50fa61f0").is_ok());
+        assert!(app.validate_rename_input("", "a8bb50fa61f0").is_err());
+        assert!(
+            app.validate_rename_input(&"x".repeat(41), "a8bb50fa61f0")
+                .is_err()
+        );
+        assert!(app.validate_rename_input("COCINA", "a8bb50fa61f0").is_err());
+        assert!(
+            app.validate_rename_input("control\n", "a8bb50fa61f0")
+                .is_err()
+        );
+        app.lights[1].name = "Ñandú".to_string();
+        app.lights[2].name = "ñandú".to_string();
+        assert!(app.validate_rename_input("ÑANDÚ", "a8bb50fa61f0").is_err());
+        if let Modal::Rename(state) = &mut app.modal {
+            state.input = String::new();
+        }
+        assert!(app.rename_candidate().is_err());
+        assert!(app.rename_state().unwrap().error.is_some());
+        app.apply_rename("Ok");
+        assert_eq!(app.lights[0].name, "Ok");
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn hidden_toggle_moves_selection() {
+        let mut app = app();
+        let mac = app.selected_mac().unwrap();
+        let (toggled, hidden) = app.toggle_hidden().unwrap();
+        assert_eq!(toggled, mac);
+        assert!(hidden);
+        assert!(app.meta_for(&mac).hidden);
+        assert!(!app.visible_indices().contains(&0));
+        assert_ne!(app.selected, 0);
+    }
+
+    #[test]
+    fn target_is_persisted_in_temporary_store() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("openwiz-tui-target-{nonce}"));
+        let paths = crate::store::Paths::new(root.join("config"), root.join("cache"));
+        let mut store = crate::store::Store::load_from(paths.clone()).unwrap();
+        let mut app = app();
+        app.set_target_without_pending(TargetKind::Group("sala".to_string()));
+        app.persist_target(&mut store).unwrap();
+        let loaded = crate::store::Store::load_from(paths).unwrap();
+        assert_eq!(loaded.config.settings.target, "group:sala");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn target_debounces_300ms() {
+        let mut app = app();
+        let now = Instant::now();
+        app.cycle_target();
+        assert_eq!(app.take_due_target(now), None);
+        assert_eq!(
+            app.take_due_target(now + Duration::from_millis(301)),
+            Some(TargetKind::Group("sala".to_string()))
+        );
+    }
+
+    #[test]
+    fn discovery_merge_separates_new_and_known() {
+        let mut app = app();
+        let known = DiscoveredLight {
+            ip: "192.0.2.1".parse().unwrap(),
+            mac: "a8bb50fa61f0".to_string(),
+            pilot: crate::proto::Pilot {
+                mac: "a8bb50fa61f0".to_string(),
+                ..Default::default()
+            },
+            system: None,
+            model: None,
+        };
+        let new = DiscoveredLight {
+            ip: "192.0.2.2".parse().unwrap(),
+            mac: "a8bb50fa61f9".to_string(),
+            pilot: crate::proto::Pilot {
+                mac: "a8bb50fa61f9".to_string(),
+                ..Default::default()
+            },
+            system: None,
+            model: None,
+        };
+        app.begin_discovery();
+        app.set_discovery_results(vec![known, new]);
+        let state = app.discovery_state().unwrap();
+        assert!(!state.loading);
+        assert_eq!(state.entries.len(), 2);
+        assert!(!state.entries[0].known, "las nuevas van primero");
+        assert!(state.entries[1].known);
+        let added = app.discovery_add_selected().unwrap();
+        assert_eq!(added.mac, "a8bb50fa61f9");
+        assert!(app.discovery_add_all_new().is_empty());
     }
 }

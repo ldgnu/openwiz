@@ -8,6 +8,7 @@ pub mod discovery;
 pub mod engine;
 pub mod lock;
 pub mod proto;
+pub mod scenes;
 pub mod store;
 pub mod target;
 pub mod tui;

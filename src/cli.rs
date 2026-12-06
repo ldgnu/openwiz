@@ -38,48 +38,7 @@ const PRESETS: [(u8, u8, u8); 9] = [
     (0xFF, 0x4D, 0x6D),
 ];
 
-/// Tabla autoritativa de escenas de pywizlight. Los IDs 1..32 son los que
-/// recorren `scene next/prev`; 40 y 1000 se pueden pedir explícitamente.
-const SCENES: &[(u32, &str)] = &[
-    (1, "Ocean"),
-    (2, "Romance"),
-    (3, "Sunset"),
-    (4, "Party"),
-    (5, "Fireplace"),
-    (6, "Cozy"),
-    (7, "Forest"),
-    (8, "Pastel colors"),
-    (9, "Wake-up"),
-    (10, "Bedtime"),
-    (11, "Warm white"),
-    (12, "Daylight"),
-    (13, "Cool white"),
-    (14, "Night light"),
-    (15, "Focus"),
-    (16, "Relax"),
-    (17, "True colors"),
-    (18, "TV time"),
-    (19, "Plantgrowth"),
-    (20, "Spring"),
-    (21, "Summer"),
-    (22, "Fall"),
-    (23, "Deep dive"),
-    (24, "Jungle"),
-    (25, "Mojito"),
-    (26, "Club"),
-    (27, "Christmas"),
-    (28, "Halloween"),
-    (29, "Candlelight"),
-    (30, "Golden white"),
-    (31, "Pulse"),
-    (32, "Steampunk"),
-    (33, "Diwali"),
-    (34, "White"),
-    (35, "Alarm"),
-    (36, "Snowy sky"),
-    (40, "Dim-to-warm"),
-    (1000, "Rhythm"),
-];
+pub use crate::scenes::scene_name;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -282,17 +241,29 @@ pub fn parse_scene(value: &str, current: Option<u32>) -> Result<u32> {
         _ => {}
     }
     if let Ok(number) = value.parse::<u32>() {
-        return if SCENES.iter().any(|(id, _)| *id == number) {
+        return if crate::scenes::SCENES
+            .iter()
+            .any(|(id, _)| u32::from(*id) == number)
+            || crate::scenes::EXTRA_SCENES
+                .iter()
+                .any(|(id, _)| *id == number)
+        {
             Ok(number)
         } else {
             Err(coded(2, format!("la escena {number} no existe")))
         };
     }
     let key = scene_key(value);
-    SCENES
+    crate::scenes::SCENES
         .iter()
         .find(|(_, name)| scene_key(name) == key)
-        .map(|(id, _)| *id)
+        .map(|(id, _)| u32::from(*id))
+        .or_else(|| {
+            crate::scenes::EXTRA_SCENES
+                .iter()
+                .find(|(_, name)| scene_key(name) == key)
+                .map(|(id, _)| *id)
+        })
         .ok_or_else(|| coded(2, format!("no conozco la escena «{value}»")))
 }
 
@@ -316,14 +287,6 @@ fn scene_key(value: &str) -> String {
         .filter(|character| character.is_ascii_alphanumeric())
         .map(|character| character.to_ascii_lowercase())
         .collect()
-}
-
-pub fn scene_name(id: u32) -> &'static str {
-    SCENES
-        .iter()
-        .find(|(scene_id, _)| *scene_id == id)
-        .map(|(_, name)| *name)
-        .unwrap_or("desconocida")
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -352,7 +315,10 @@ pub fn run(cli: Cli) -> Result<()> {
         },
         Command::Target { value } => command_target(value.as_deref(), quiet),
         Command::Key { action } => command_key(&action),
-        Command::Tui => crate::tui::run(&Store::load()?),
+        Command::Tui => {
+            let mut store = Store::load()?;
+            crate::tui::run(&mut store)
+        }
     }
 }
 

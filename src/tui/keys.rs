@@ -9,6 +9,10 @@ pub enum UiMode {
     Filter,
     Help,
     Temp,
+    Color,
+    Scenes,
+    Rename,
+    Discover,
 }
 
 /// Acción semántica producida por una tecla.
@@ -45,6 +49,18 @@ pub enum Action {
     FilterApply,
     FilterCancel,
     ExitTemp,
+    ModalConfirm,
+    ModalCancel,
+    ModalLeft,
+    ModalRight,
+    ModalUp,
+    ModalDown,
+    ModalAdjust(i32),
+    ModalChannelNext,
+    ModalChannelPrev,
+    ModalReset,
+    ModalAdd,
+    ModalAddAll,
     Noop,
 }
 
@@ -68,6 +84,41 @@ pub fn map_key(key: KeyEvent, mode: UiMode) -> Action {
             KeyCode::Esc => Action::ExitTemp,
             KeyCode::Left => Action::TempDown(step(&key)),
             KeyCode::Right => Action::TempUp(step(&key)),
+            _ => Action::Noop,
+        },
+        UiMode::Color => match key.code {
+            KeyCode::Esc => Action::ModalCancel,
+            KeyCode::Enter => Action::ModalConfirm,
+            KeyCode::Char('j') | KeyCode::Down => Action::ModalChannelNext,
+            KeyCode::Char('k') | KeyCode::Up => Action::ModalChannelPrev,
+            KeyCode::Char('h') | KeyCode::Left => Action::ModalAdjust(-step_small(&key)),
+            KeyCode::Char('l') | KeyCode::Right => Action::ModalAdjust(step_small(&key)),
+            KeyCode::Char('r') => Action::ModalReset,
+            _ => Action::Noop,
+        },
+        UiMode::Scenes => match key.code {
+            KeyCode::Esc => Action::ModalCancel,
+            KeyCode::Enter => Action::ModalConfirm,
+            KeyCode::Char('h') | KeyCode::Left => Action::ModalLeft,
+            KeyCode::Char('l') | KeyCode::Right => Action::ModalRight,
+            KeyCode::Char('j') | KeyCode::Down => Action::ModalDown,
+            KeyCode::Char('k') | KeyCode::Up => Action::ModalUp,
+            _ => Action::Noop,
+        },
+        UiMode::Rename => match key.code {
+            KeyCode::Esc => Action::ModalCancel,
+            KeyCode::Enter => Action::ModalConfirm,
+            KeyCode::Backspace => Action::Backspace,
+            KeyCode::Char(character) if !character.is_control() => Action::Text(character),
+            _ => Action::Noop,
+        },
+        UiMode::Discover => match key.code {
+            KeyCode::Esc => Action::ModalCancel,
+            KeyCode::Enter => Action::ModalConfirm,
+            KeyCode::Char('j') | KeyCode::Down => Action::ModalDown,
+            KeyCode::Char('k') | KeyCode::Up => Action::ModalUp,
+            KeyCode::Char('a') => Action::ModalAdd,
+            KeyCode::Char('A') => Action::ModalAddAll,
             _ => Action::Noop,
         },
         UiMode::Normal => match key.code {
@@ -107,6 +158,14 @@ fn step(key: &KeyEvent) -> u16 {
         500
     } else {
         100
+    }
+}
+
+fn step_small(key: &KeyEvent) -> i32 {
+    if key.modifiers.contains(KeyModifiers::SHIFT) {
+        10
+    } else {
+        1
     }
 }
 
@@ -222,5 +281,39 @@ mod tests {
         );
         let shifted = KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT);
         assert_eq!(map_key(shifted, UiMode::Temp), Action::TempUp(500));
+    }
+    #[test]
+    fn modals_do_not_quit_with_q_and_esc_cancels() {
+        for mode in [
+            UiMode::Color,
+            UiMode::Scenes,
+            UiMode::Rename,
+            UiMode::Discover,
+        ] {
+            assert_ne!(map_key(key(KeyCode::Char('q')), mode), Action::Quit);
+            assert_eq!(map_key(key(KeyCode::Esc), mode), Action::ModalCancel);
+        }
+        assert_eq!(
+            map_key(key(KeyCode::Char('h')), UiMode::Color),
+            Action::ModalAdjust(-1)
+        );
+        let shifted = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::SHIFT);
+        assert_eq!(map_key(shifted, UiMode::Color), Action::ModalAdjust(10));
+        assert_eq!(
+            map_key(key(KeyCode::Char('j')), UiMode::Color),
+            Action::ModalChannelNext
+        );
+        assert_eq!(
+            map_key(key(KeyCode::Char('h')), UiMode::Scenes),
+            Action::ModalLeft
+        );
+        assert_eq!(
+            map_key(key(KeyCode::Char('q')), UiMode::Rename),
+            Action::Text('q')
+        );
+        assert_eq!(
+            map_key(key(KeyCode::Char('A')), UiMode::Discover),
+            Action::ModalAddAll
+        );
     }
 }

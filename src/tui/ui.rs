@@ -10,7 +10,7 @@ use ratatui::{
 
 use crate::{
     engine::Desired,
-    tui::app::{App, preset_rgb},
+    tui::app::{App, Modal, preset_rgb},
 };
 
 pub const FOOTER: &str = "j/k mover · espacio on/off · ←/→ brillo · c color · t temp · s escenas · 1-9 presets · g alcance · a todas · d descubrir · r renombrar · / filtrar · h ocultar · f flash · y sync · l log · Tab foco · ? ayuda · q salir";
@@ -71,6 +71,193 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
     if app.logs_visible {
         render_logs(frame, app, area);
+    }
+    render_modal(frame, app, area);
+}
+
+fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
+    match &app.modal {
+        Modal::None => {}
+        Modal::Color(editor) => {
+            let popup = centered(area, 62, 15);
+            frame.render_widget(Clear, popup);
+            let channel = editor.channel;
+            let line = |label: &str, value: String, active: bool| {
+                let style = if active {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                Line::from(vec![
+                    Span::styled(format!("{label:>2} "), style),
+                    Span::raw(value),
+                ])
+            };
+            let rgb = editor.rgb();
+            let mut lines = vec![
+                Line::from("Color HSV"),
+                line(
+                    "H",
+                    format!("{:>3}°", editor.h),
+                    channel == crate::tui::app::ColorChannel::H,
+                ),
+                line(
+                    "S",
+                    format!("{:>3}%", editor.s),
+                    channel == crate::tui::app::ColorChannel::S,
+                ),
+                line(
+                    "V",
+                    format!("{:>3}%", editor.v),
+                    channel == crate::tui::app::ColorChannel::V,
+                ),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("██ ", Style::default().fg(terminal_color(rgb))),
+                    Span::raw(crate::tui::app::rgb_hex(rgb)),
+                ]),
+            ];
+            if let Some(warning) = &editor.warning {
+                lines.push(Line::from(Span::styled(
+                    warning.clone(),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+            lines.push(Line::from(
+                "j/k canal · h/l ±1 · Shift ±10 · r reset · Enter aplicar · Esc cancelar",
+            ));
+            frame.render_widget(
+                Paragraph::new(lines).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title("Editor de color"),
+                ),
+                popup,
+            );
+        }
+        Modal::Scenes(modal) => {
+            let popup = centered(area, 92.min(area.width), 13);
+            frame.render_widget(Clear, popup);
+            let mut lines = Vec::new();
+            for row in 0..4 {
+                let mut spans = Vec::new();
+                for column in 0..8 {
+                    let index = row * 8 + column;
+                    let (id, name) = crate::scenes::SCENES[index];
+                    let label = format!("{id:>2} {:<11.11}", name);
+                    let style = if index == modal.index {
+                        Style::default().fg(Color::Black).bg(Color::Cyan)
+                    } else {
+                        Style::default()
+                    };
+                    spans.push(Span::styled(format!("{label} "), style));
+                }
+                lines.push(Line::from(spans));
+            }
+            let (id, name) = crate::scenes::SCENES[modal.index];
+            lines.push(Line::from(""));
+            lines.push(Line::from(format!("Escena {id} · {name}")));
+            lines.push(Line::from("h/j/k/l mover · Enter aplicar · Esc cerrar"));
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .block(Block::default().borders(Borders::ALL).title("Escenas")),
+                popup,
+            );
+        }
+        Modal::Rename(state) => {
+            let popup = centered(area, 64, 9);
+            frame.render_widget(Clear, popup);
+            let mut lines = vec![
+                Line::from(format!("id: {} (no cambia)", state.id)),
+                Line::from(format!("nombre: {}", state.input)),
+            ];
+            if let Some(error) = &state.error {
+                lines.push(Line::from(Span::styled(
+                    error.clone(),
+                    Style::default().fg(Color::Red),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from("Enter guardar · Esc cancelar"));
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .block(Block::default().borders(Borders::ALL).title("Renombrar")),
+                popup,
+            );
+        }
+        Modal::Discover(state) => {
+            let popup = centered(area, 84.min(area.width), 18);
+            frame.render_widget(Clear, popup);
+            let mut lines = Vec::new();
+            if state.loading {
+                lines.push(Line::from("Descubriendo… 800 ms"));
+            } else if let Some(error) = &state.error {
+                lines.push(Line::from(Span::styled(
+                    error.clone(),
+                    Style::default().fg(Color::Red),
+                )));
+            } else {
+                let mut last_known = false;
+                for (index, entry) in state.entries.iter().enumerate() {
+                    if !last_known && entry.known {
+                        lines.push(Line::from("— Conocidas —"));
+                        last_known = true;
+                    }
+                    if index == 0 && !entry.known {
+                        lines.push(Line::from("— Nuevas —"));
+                    }
+                    let marker = if entry.added { "✓" } else { " " };
+                    let prefix = if index == state.selected { "▶" } else { " " };
+                    lines.push(Line::from(format!(
+                        "{prefix} [{marker}] {:<12} {:<15} {}",
+                        entry.mac,
+                        entry.ip,
+                        entry.model.clone().unwrap_or_default()
+                    )));
+                }
+                if state.entries.is_empty() {
+                    lines.push(Line::from("No se encontraron luces."));
+                }
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(
+                "j/k mover · a agregar · A agregar nuevas · Enter cerrar · Esc cancelar",
+            ));
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .block(Block::default().borders(Borders::ALL).title("Descubrir")),
+                popup,
+            );
+        }
+    }
+}
+
+fn terminal_color((r, g, b): (u8, u8, u8)) -> Color {
+    let truecolor = std::env::var("COLORTERM")
+        .map(|value| value.contains("truecolor") || value.contains("24bit"))
+        .unwrap_or(false);
+    if truecolor {
+        Color::Rgb(r, g, b)
+    } else {
+        Color::Indexed(rgb_to_ansi256(r, g, b))
+    }
+}
+
+fn rgb_to_ansi256(r: u8, g: u8, b: u8) -> u8 {
+    if r == g && g == b {
+        if r < 8 {
+            16
+        } else if r > 248 {
+            231
+        } else {
+            (232 + ((u16::from(r) - 8) * 24 / 247)) as u8
+        }
+    } else {
+        16 + 36 * (u16::from(r) * 5 / 255) as u8
+            + 6 * (u16::from(g) * 5 / 255) as u8
+            + (u16::from(b) * 5 / 255) as u8
     }
 }
 
@@ -415,5 +602,73 @@ mod tests {
     fn renders_small_terminal_message() {
         let text = render_text(&app(), 40, 10);
         assert!(text.contains("terminal muy chica"), "{text}");
+    }
+    #[test]
+    fn renders_color_modal() {
+        let mut app = app();
+        app.lights[0].confirmed = Some(crate::proto::Pilot {
+            r: Some(255),
+            g: Some(0),
+            b: Some(0),
+            ..Default::default()
+        });
+        assert!(app.open_color_editor());
+        let text = render_text(&app, 100, 30);
+        assert!(text.contains("Editor de color"), "{text}");
+        assert!(text.contains("#FF0000"), "{text}");
+    }
+
+    #[test]
+    fn renders_scenes_modal() {
+        let mut app = app();
+        assert!(app.open_scenes());
+        let text = render_text(&app, 100, 30);
+        assert!(text.contains("Escenas"), "{text}");
+        assert!(text.contains("Ocean"), "{text}");
+    }
+
+    #[test]
+    fn renders_rename_error() {
+        let mut app = app();
+        assert!(app.open_rename());
+        if let crate::tui::app::Modal::Rename(state) = &mut app.modal {
+            state.input = String::new();
+        }
+        assert!(app.rename_candidate().is_err());
+        let text = render_text(&app, 100, 30);
+        assert!(text.contains("Renombrar"), "{text}");
+        assert!(text.contains("vacío"), "{text}");
+    }
+
+    #[test]
+    fn renders_discovery_modal_with_new_and_known() {
+        let mut app = app();
+        app.begin_discovery();
+        let known = crate::discovery::DiscoveredLight {
+            ip: "192.0.2.1".parse().unwrap(),
+            mac: "a8bb50fa61f0".to_string(),
+            pilot: crate::proto::Pilot {
+                mac: "a8bb50fa61f0".to_string(),
+                ..Default::default()
+            },
+            system: None,
+            model: None,
+        };
+        let new = crate::discovery::DiscoveredLight {
+            ip: "192.0.2.2".parse().unwrap(),
+            mac: "a8bb50fa61f9".to_string(),
+            pilot: crate::proto::Pilot {
+                mac: "a8bb50fa61f9".to_string(),
+                ..Default::default()
+            },
+            system: None,
+            model: None,
+        };
+        app.set_discovery_results(vec![known, new]);
+        let text = render_text(&app, 100, 30);
+        assert!(text.contains("Descubrir"), "{text}");
+        assert!(text.contains("Nuevas"), "{text}");
+        assert!(text.contains("Conocidas"), "{text}");
+        assert!(text.contains("a8bb50fa61f9"), "{text}");
     }
 }

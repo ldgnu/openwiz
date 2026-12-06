@@ -22,15 +22,17 @@ use crossterm::{
 use ratatui::{Terminal, backend::CrosstermBackend};
 
 use crate::{
+    discovery::{self, DiscoverOptions, DiscoveredLight},
     engine::{Engine, EngineLight, EngineSettings, Event, LightState},
     proto::PORT,
-    store::Store,
-    tui::app::{App, LightMeta},
+    store::{Light, Store, suggested_name},
+    target::{self, Target},
+    tui::app::{App, DiscoveredEntry, LightMeta, Modal, TargetKind},
 };
 
 use crate::tui::keys::Action;
 
-pub fn run(store: &Store) -> Result<()> {
+pub fn run(store: &mut Store) -> Result<()> {
     let mut lights = Vec::new();
     let mut meta = HashMap::new();
     let mut engine_lights = Vec::new();
@@ -64,6 +66,7 @@ pub fn run(store: &Store) -> Result<()> {
     }
 
     let mut app = App::new(lights, meta);
+    apply_initial_target(store, &mut app);
     let settings = EngineSettings {
         request_timeout: Duration::from_millis(700),
         retries: 1,
@@ -73,14 +76,19 @@ pub fn run(store: &Store) -> Result<()> {
     let (engine, events) = Engine::start(engine_lights, settings);
     engine.refresh_all();
 
-    let ui_result = run_terminal(&mut app, &engine, &events);
+    let ui_result = run_terminal(&mut app, &engine, &events, store);
     let shutdown_result = shutdown_engine(engine);
     ui_result?;
     shutdown_result?;
     Ok(())
 }
 
-fn run_terminal(app: &mut App, engine: &Engine, events: &Receiver<Event>) -> Result<()> {
+fn run_terminal(
+    app: &mut App,
+    engine: &Engine,
+    events: &Receiver<Event>,
+    store: &mut Store,
+) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     if let Err(error) = execute!(stdout, EnterAlternateScreen) {
@@ -97,7 +105,7 @@ fn run_terminal(app: &mut App, engine: &Engine, events: &Receiver<Event>) -> Res
     };
     let _ = terminal.clear();
 
-    let result = ui_loop(&mut terminal, app, engine, events);
+    let result = ui_loop(&mut terminal, app, engine, events, store);
 
     let _ = disable_raw_mode();
     let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
@@ -110,19 +118,39 @@ fn ui_loop(
     app: &mut App,
     engine: &Engine,
     events: &Receiver<Event>,
+    store: &mut Store,
 ) -> Result<()> {
     let mut quit = false;
+    let mut discovery_rx: Option<Receiver<Result<Vec<DiscoveredLight>, String>>> = None;
     while !quit {
         if event::poll(Duration::from_millis(100))?
             && let CrosstermEvent::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
             let action = keys::map_key(key, app.ui_mode());
-            handle_action(action, app, engine, &mut quit);
+            handle_action(action, app, engine, store, &mut quit, &mut discovery_rx)?;
         }
 
         while let Ok(event) = events.try_recv() {
             handle_engine_event(app, event);
+        }
+
+        if let Some(receiver) = &discovery_rx {
+            match receiver.try_recv() {
+                Ok(Ok(found)) => {
+                    app.set_discovery_results(found);
+                    discovery_rx = None;
+                }
+                Ok(Err(error)) => {
+                    app.set_discovery_error(error);
+                    discovery_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    app.set_discovery_error("discovery terminó sin respuesta".to_string());
+                    discovery_rx = None;
+                }
+            }
         }
 
         if let Some(values) = app.take_due_brightness(Instant::now()) {
@@ -130,13 +158,26 @@ fn ui_loop(
                 engine.set_dimming(&[mac], value);
             }
         }
+        if app.take_due_target(Instant::now()).is_some() {
+            persist_target(store, app)?;
+        }
 
         terminal.draw(|frame| ui::render(frame, app))?;
+    }
+    if app.flush_target().is_some() {
+        persist_target(store, app)?;
     }
     Ok(())
 }
 
-fn handle_action(action: Action, app: &mut App, engine: &Engine, quit: &mut bool) {
+fn handle_action(
+    action: Action,
+    app: &mut App,
+    engine: &Engine,
+    store: &mut Store,
+    quit: &mut bool,
+    discovery_rx: &mut Option<Receiver<Result<Vec<DiscoveredLight>, String>>>,
+) -> Result<()> {
     match action {
         Action::Quit => *quit = true,
         Action::ToggleHelp => app.toggle_help(),
@@ -153,9 +194,19 @@ fn handle_action(action: Action, app: &mut App, engine: &Engine, quit: &mut bool
         }
         Action::BrightnessDown => app.adjust_brightness(-5, Instant::now()),
         Action::BrightnessUp => app.adjust_brightness(5, Instant::now()),
-        Action::Color => app.stub("color"),
+        Action::Color => {
+            if app.open_color_editor() {
+                app.push_log("editor de color".to_string());
+            } else if let Some(toast) = &app.toast {
+                app.push_log(toast.clone());
+            }
+        }
         Action::TempMode => app.enter_temp_mode(),
-        Action::Scene => app.stub("escenas"),
+        Action::Scene => {
+            if app.open_scenes() {
+                app.push_log("selector de escenas".to_string());
+            }
+        }
         Action::Preset(number) => {
             for (mac, rgb) in app.apply_preset(number) {
                 engine.set_color(&[mac], rgb);
@@ -170,10 +221,24 @@ fn handle_action(action: Action, app: &mut App, engine: &Engine, quit: &mut bool
             app.target_all();
             app.push_log("alcance: todas".to_string());
         }
-        Action::Discover => app.stub("descubrir"),
-        Action::Rename => app.stub("renombrar"),
+        Action::Discover => {
+            app.begin_discovery();
+            *discovery_rx = Some(start_discovery(store));
+        }
+        Action::Rename => {
+            app.open_rename();
+        }
         Action::StartFilter => app.begin_filter(),
-        Action::Hide => app.stub("ocultar"),
+        Action::Hide => {
+            if let Some((mac, hidden)) = app.toggle_hidden() {
+                persist_hidden(store, &mac, hidden)?;
+                app.push_log(if hidden {
+                    format!("{mac}: oculta")
+                } else {
+                    format!("{mac}: visible")
+                });
+            }
+        }
         Action::Flash => app.stub("flash"),
         Action::Sync => app.stub("sync"),
         Action::Log => {
@@ -190,13 +255,214 @@ fn handle_action(action: Action, app: &mut App, engine: &Engine, quit: &mut bool
                 engine.set_temp(&[mac], temp);
             }
         }
-        Action::Text(character) => app.push_filter_char(character),
-        Action::Backspace => app.filter_backspace(),
+        Action::Text(character) => {
+            if matches!(app.modal, Modal::Rename(_)) {
+                app.rename_push(character);
+            } else {
+                app.push_filter_char(character);
+            }
+        }
+        Action::Backspace => {
+            if matches!(app.modal, Modal::Rename(_)) {
+                app.rename_backspace();
+            } else {
+                app.filter_backspace();
+            }
+        }
         Action::FilterApply => app.apply_filter(),
         Action::FilterCancel => app.cancel_filter(),
         Action::ExitTemp => app.exit_temp_mode(),
+        Action::ModalConfirm => match app.modal.clone() {
+            Modal::Color(_) => {
+                if let Some((macs, rgb)) = app.color_apply() {
+                    for mac in macs {
+                        engine.set_color(&[mac], rgb);
+                    }
+                    app.push_log(format!("color {}", crate::tui::app::rgb_hex(rgb)));
+                }
+            }
+            Modal::Scenes(_) => {
+                if let Some((macs, scene)) = app.scene_apply() {
+                    for mac in macs {
+                        engine.set_scene(&[mac], scene);
+                    }
+                    app.push_log(format!("escena {scene}"));
+                }
+            }
+            Modal::Rename(_) => {
+                if let Ok((mac, name)) = app.rename_candidate() {
+                    persist_rename(store, &mac, &name)?;
+                    app.apply_rename(&name);
+                    app.push_log(format!("{name}: renombrada"));
+                }
+            }
+            Modal::Discover(_) => {
+                app.close_modal();
+                engine.refresh_all();
+            }
+            Modal::None => {}
+        },
+        Action::ModalCancel => app.close_modal(),
+        Action::ModalLeft => {
+            if matches!(app.modal, Modal::Scenes(_)) {
+                app.scene_move(-1, 0);
+            }
+        }
+        Action::ModalRight => {
+            if matches!(app.modal, Modal::Scenes(_)) {
+                app.scene_move(1, 0);
+            }
+        }
+        Action::ModalUp => match &app.modal {
+            Modal::Scenes(_) => app.scene_move(0, -1),
+            Modal::Discover(_) => app.discovery_move(-1),
+            _ => {}
+        },
+        Action::ModalDown => match &app.modal {
+            Modal::Scenes(_) => app.scene_move(0, 1),
+            Modal::Discover(_) => app.discovery_move(1),
+            _ => {}
+        },
+        Action::ModalAdjust(delta) => app.color_adjust(delta),
+        Action::ModalChannelNext => app.color_next_channel(1),
+        Action::ModalChannelPrev => app.color_next_channel(-1),
+        Action::ModalReset => app.color_reset(),
+        Action::ModalAdd => {
+            if let Some(entry) = app.discovery_add_selected() {
+                persist_discovered(store, app, &entry)?;
+                engine.refresh_all();
+            }
+        }
+        Action::ModalAddAll => {
+            for entry in app.discovery_add_all_new() {
+                persist_discovered(store, app, &entry)?;
+            }
+            engine.refresh_all();
+        }
         Action::Noop => {}
     }
+    Ok(())
+}
+
+fn apply_initial_target(store: &Store, app: &mut App) {
+    let target = target::active_target(&store.lights.lights, &store.config.settings.target);
+    match target {
+        Target::All => app.set_target_without_pending(TargetKind::All),
+        Target::Group(group) => app.set_target_without_pending(TargetKind::Group(group)),
+        Target::Light(index) => {
+            if store.lights.lights[index].hidden {
+                app.set_target_without_pending(TargetKind::All);
+            } else {
+                app.selected = index;
+                app.set_target_without_pending(TargetKind::ThisLight);
+            }
+        }
+    }
+    app.ensure_selected();
+}
+
+fn persist_target(store: &mut Store, app: &App) -> Result<()> {
+    app.persist_target(store)
+}
+
+fn persist_rename(store: &mut Store, mac: &str, name: &str) -> Result<()> {
+    if let Some(light) = store
+        .lights
+        .lights
+        .iter_mut()
+        .find(|light| light.mac == mac)
+    {
+        light.name = name.to_string();
+        store.save_lights()?;
+    }
+    Ok(())
+}
+
+fn persist_hidden(store: &mut Store, mac: &str, hidden: bool) -> Result<()> {
+    if let Some(light) = store
+        .lights
+        .lights
+        .iter_mut()
+        .find(|light| light.mac == mac)
+    {
+        light.hidden = hidden;
+        store.save_lights()?;
+    }
+    Ok(())
+}
+
+fn start_discovery(store: &Store) -> Receiver<Result<Vec<DiscoveredLight>, String>> {
+    let probe_ips = store
+        .lights
+        .lights
+        .iter()
+        .filter_map(|light| light.last_ip.as_deref())
+        .filter_map(|ip| ip.parse().ok())
+        .collect();
+    let options = DiscoverOptions {
+        timeout: Duration::from_millis(800),
+        probe_ips,
+        subnet: None,
+        quiet: true,
+    };
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let result = discovery::discover(&options).map_err(|error| error.to_string());
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
+fn persist_discovered(store: &mut Store, app: &mut App, entry: &DiscoveredEntry) -> Result<()> {
+    if let Some(index) = store.find_by_mac(&entry.mac) {
+        let light = &mut store.lights.lights[index];
+        light.last_ip = Some(entry.ip.clone());
+        light.capabilities = entry.capabilities.clone();
+        light.model = entry.model.clone();
+        light.fw_version = entry.fw_version.clone();
+        let mac = light.mac.clone();
+        let meta = LightMeta::from_light(light);
+        store.save_lights()?;
+        app.update_meta(&mac, meta);
+        app.push_log(format!("{mac}: actualizada por discovery"));
+    } else {
+        let name = suggested_name(
+            entry.model.as_deref().unwrap_or(""),
+            &entry.mac,
+            &store.lights.lights,
+        );
+        let light = Light {
+            name,
+            mac: entry.mac.clone(),
+            last_ip: Some(entry.ip.clone()),
+            capabilities: entry.capabilities.clone(),
+            model: entry.model.clone(),
+            fw_version: entry.fw_version.clone(),
+            ..Default::default()
+        };
+        let index = store.add_light(light)?;
+        let light = store.lights.lights[index].clone();
+        store.save_lights()?;
+        let meta = LightMeta::from_light(&light);
+        app.add_light_state(
+            LightState {
+                mac: light.mac.clone(),
+                name: light.name.clone(),
+                desired: None,
+                confirmed: None,
+                pending: false,
+                online: false,
+                last_error: None,
+                rssi: None,
+            },
+            meta,
+        );
+        app.push_log(format!(
+            "{}: agregada (reiniciá para controlarla)",
+            light.mac
+        ));
+    }
+    Ok(())
 }
 
 fn handle_engine_event(app: &mut App, event: Event) {
