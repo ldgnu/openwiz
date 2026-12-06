@@ -105,7 +105,8 @@ pub enum Command {
     },
     /// Cambia el brillo (absoluto o +N/-N).
     Dim {
-        /// N, +N o -N.
+        /// N, +N o -N (los negativos se aceptan literalmente).
+        #[arg(allow_hyphen_values = true)]
         value: String,
         #[arg(long, value_name = "REF")]
         light: Option<String>,
@@ -119,7 +120,8 @@ pub enum Command {
     },
     /// Cambia la temperatura de color; enciende la luz.
     Temp {
-        /// K, +N o -N.
+        /// K, +N o -N (los negativos se aceptan literalmente).
+        #[arg(allow_hyphen_values = true)]
         value: String,
         #[arg(long, value_name = "REF")]
         light: Option<String>,
@@ -2368,6 +2370,28 @@ fn pad(value: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clap_accepts_negative_dim_and_temp_values() {
+        let dim = Cli::try_parse_from(["openwiz", "dim", "-10", "--light", "x"]).unwrap();
+        match dim.command {
+            Some(Command::Dim { value, light }) => {
+                assert_eq!(value, "-10");
+                assert_eq!(light.as_deref(), Some("x"));
+            }
+            _ => panic!("se esperaba Dim"),
+        }
+        let temp = Cli::try_parse_from(["openwiz", "temp", "-500"]).unwrap();
+        match temp.command {
+            Some(Command::Temp { value, .. }) => assert_eq!(value, "-500"),
+            _ => panic!("se esperaba Temp"),
+        }
+        let dim_plus = Cli::try_parse_from(["openwiz", "dim", "+10"]).unwrap();
+        match dim_plus.command {
+            Some(Command::Dim { value, .. }) => assert_eq!(value, "+10"),
+            _ => panic!("se esperaba Dim"),
+        }
+    }
 
     #[test]
     fn parses_adjustments() {

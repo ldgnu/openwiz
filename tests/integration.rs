@@ -1757,3 +1757,73 @@ fn push_once_invokes_fake_openaula() {
     assert!(args.contains("2"), "{args}");
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn negative_dim_and_temp_reach_target_resolution() {
+    let root = key_fixture();
+    for args in [
+        vec!["dim", "-10", "--light", "no-existe"],
+        vec!["temp", "-500", "--light", "no-existe"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+            .args(&args)
+            .env("XDG_CONFIG_HOME", &root)
+            .env("XDG_CACHE_HOME", &root)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "args: {args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("unexpected argument"), "{stderr}");
+        assert!(stderr.contains("no encontré"), "{stderr}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn dim_negative_lowers_brightness_with_fake_udp() {
+    let _port = KEY_PORT_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = key_fixture();
+    let set_params = Arc::new(Mutex::new(Vec::new()));
+    let set_params_server = Arc::clone(&set_params);
+    let server = FakeServer::spawn_on(
+        ("127.0.0.1", 38899),
+        2,
+        move |request, _index| match request["method"].as_str() {
+            Some("getPilot") => Some(
+                json!({
+                    "method":"getPilot","env":"pro",
+                    "result":{"mac":"a8bb50fa61f0","state":true,"dimming":40,"rssi":-50}
+                })
+                .to_string(),
+            ),
+            Some("setPilot") => {
+                set_params_server
+                    .lock()
+                    .unwrap()
+                    .push(request["params"].clone());
+                Some(json!({"method":"setPilot","env":"pro","result":{"success":true}}).to_string())
+            }
+            _ => None,
+        },
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openwiz"))
+        .args(["--quiet", "dim", "-2"])
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .output()
+        .unwrap();
+
+    assert_eq!(server.finish(), 2);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let params = set_params.lock().unwrap().clone();
+    assert_eq!(params.len(), 1);
+    assert_eq!(params[0]["dimming"].as_u64(), Some(38));
+    let _ = std::fs::remove_dir_all(root);
+}

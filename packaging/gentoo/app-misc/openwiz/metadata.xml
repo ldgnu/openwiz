@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<maintainer type="person">
+		<email>ldgnu@users.noreply.github.com</email>
+		<name>Javier Solis</name>
+	</maintainer>
+	<longdescription lang="es">
+		openwiz es un cliente de línea de comandos y TUI para controlar
+		luces WiZ por UDP desde la terminal. Descubre las luces de la red
+		local, guarda escenas y presets, y permite integrar atajos con
+		Sway sin depender de systemd. Incluye openwiz-bg.sh para ejecutar
+		watch y sync en segundo plano con OpenRC, e install-sway.sh para
+		agregar el bloque de atajos a la configuración de Sway.
+	</longdescription>
+	<upstream>
+		<remote-id type="github">ldgnu/openwiz</remote-id>
+	</upstream>
+</pkgmetadata>
