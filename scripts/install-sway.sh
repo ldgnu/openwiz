@@ -67,7 +67,7 @@ OPENWIZ_BLOCK
     if [ "$WITH_BG" = 1 ]; then
         printf 'exec_always --no-startup-id %s\n' "$OPENWIZ_BG_BIN"
     else
-        printf '# exec_always --no-startup-id %s   # activar cuando se habiliten alertas/sync (el dueño pidió no encender la luz hasta mañana)\n' "$OPENWIZ_BG_BIN"
+        printf '# exec_always --no-startup-id %s   # activar cuando se habiliten las alertas (el dueño pidió no encender la luz hasta mañana)\n' "$OPENWIZ_BG_BIN"
     fi
     cat <<'OPENWIZ_BLOCK'
 # <<< openwiz <<<

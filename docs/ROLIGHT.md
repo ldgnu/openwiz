@@ -26,11 +26,11 @@ r.ACTIONS.extend(a for a in _lights_actions(r) if a[0] not in _have)
 
 2. La función `_lights_actions(r)` (con `OPENWIZ_BIN`) más abajo en el archivo.
 
-El bloque agrega **22 acciones** a la sección **"Luces"**. Usa la ruta absoluta
+El bloque agrega **21 acciones** a la sección **"Luces"**. Usa la ruta absoluta
 `/home/ldgnu/.local/bin/openwiz` porque rolight no siempre tiene `~/.local/bin`
 en `PATH`. Los comandos `key` ya son silenciosos; el resto lleva `--quiet`.
 
-### Las 22 acciones
+### Las 21 acciones
 
 | Acción | Comando |
 |---|---|
@@ -55,7 +55,9 @@ en `PATH`. Los comandos `key` ya son silenciosos; el resto lleva `--quiet`.
 | Luces: escena anterior | `openwiz --quiet scene prev` |
 | Luces: alerta crítica (prueba) | `openwiz --quiet alert --level critical --duration-ms 1500` |
 | Luces: abrir TUI | `foot -a openwiz -e openwiz` |
-| Luces: sync teclado ON/OFF | `openwiz key sync-toggle` |
+
+El sync con el teclado ya no está expuesto en rolight: quedó como comando manual
+opt-in (`openwiz sync`) y no se inicia solo.
 
 ## `dim -10` y el `--`
 

@@ -40,7 +40,6 @@ pub enum Action {
     StartFilter,
     Hide,
     Flash,
-    Sync,
     Log,
     TempDown(u16),
     TempUp(u16),
@@ -61,7 +60,6 @@ pub enum Action {
     ModalReset,
     ModalAdd,
     ModalAddAll,
-    SyncPerLight,
     Noop,
 }
 
@@ -146,8 +144,6 @@ pub fn map_key(key: KeyEvent, mode: UiMode) -> Action {
             KeyCode::Char('/') => Action::StartFilter,
             KeyCode::Char('h') => Action::Hide,
             KeyCode::Char('f') => Action::Flash,
-            KeyCode::Char('y') => Action::Sync,
-            KeyCode::Char('Y') => Action::SyncPerLight,
             KeyCode::Char('l') => Action::Log,
             KeyCode::Esc => Action::Noop,
             _ => Action::Noop,
@@ -246,6 +242,14 @@ mod tests {
         assert_eq!(
             map_key(key(KeyCode::Char('/')), UiMode::Normal),
             Action::StartFilter
+        );
+        assert_eq!(
+            map_key(key(KeyCode::Char('y')), UiMode::Normal),
+            Action::Noop
+        );
+        assert_eq!(
+            map_key(key(KeyCode::Char('Y')), UiMode::Normal),
+            Action::Noop
         );
     }
 

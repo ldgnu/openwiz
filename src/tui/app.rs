@@ -10,7 +10,7 @@ use crate::{
     discovery::DiscoveredLight,
     engine::{Desired, EngineLight, LightState},
     scenes::SCENES,
-    store::{Capabilities, Light, Store},
+    store::{Capabilities, Light},
     tui::keys::UiMode,
 };
 
@@ -188,7 +188,6 @@ pub struct App {
     pub toast: Option<String>,
     pub modal: Modal,
     pub flash_pending: bool,
-    pub sync_enabled: bool,
     pub keyboard_ok: bool,
     filter_before: String,
     pending_brightness: Option<(Vec<(String, u8)>, Instant)>,
@@ -212,7 +211,6 @@ impl App {
             toast: None,
             modal: Modal::None,
             flash_pending: false,
-            sync_enabled: false,
             keyboard_ok: false,
             filter_before: String::new(),
             pending_brightness: None,
@@ -476,33 +474,8 @@ impl App {
         self.logs_visible = !self.logs_visible;
     }
 
-    pub fn set_sync_enabled(&mut self, enabled: bool) {
-        self.sync_enabled = enabled;
-    }
-
     pub fn set_keyboard_ok(&mut self, ok: bool) {
         self.keyboard_ok = ok;
-    }
-
-    pub fn toggle_sync(&mut self, store: &mut Store) -> bool {
-        let previous = store.config.settings.sync.enabled;
-        let desired = !previous;
-        store.config.settings.sync.enabled = desired;
-        if let Err(error) = store.save_config() {
-            store.config.settings.sync.enabled = previous;
-            let message = format!("sync: no se pudo guardar: {error}");
-            self.toast = Some(message.clone());
-            self.push_log(message);
-            return false;
-        }
-        self.sync_enabled = desired;
-        let mut message = format!("sync {}", if desired { "ON" } else { "OFF" });
-        if !self.keyboard_ok {
-            message.push_str(" · teclado no disponible");
-        }
-        self.toast = Some(message.clone());
-        self.push_log(message);
-        true
     }
 
     pub fn begin_flash(&mut self) -> bool {
@@ -1382,29 +1355,6 @@ mod tests {
         assert!(app.log.iter().any(|line| line.contains("flash: sin red")));
     }
 
-    #[test]
-    fn sync_toggle_persists() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("openwiz-tui-sync-{nonce}"));
-        let paths = crate::store::Paths::new(root.join("config"), root.join("cache"));
-        let mut store = crate::store::Store::load_from(paths.clone()).unwrap();
-        let mut app = app();
-        app.set_keyboard_ok(true);
-
-        assert!(app.toggle_sync(&mut store));
-        assert!(app.sync_enabled);
-        let loaded = crate::store::Store::load_from(paths.clone()).unwrap();
-        assert!(loaded.config.settings.sync.enabled);
-
-        assert!(app.toggle_sync(&mut store));
-        assert!(!app.sync_enabled);
-        let loaded = crate::store::Store::load_from(paths.clone()).unwrap();
-        assert!(!loaded.config.settings.sync.enabled);
-        let _ = std::fs::remove_dir_all(root);
-    }
     #[test]
     fn discovery_added_lights_are_registered_in_engine() {
         use crate::engine::{Engine, EngineSettings};

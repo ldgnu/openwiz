@@ -69,7 +69,6 @@ pub fn run(store: &mut Store) -> Result<()> {
     }
 
     let mut app = App::new(lights, meta);
-    app.set_sync_enabled(store.config.settings.sync.enabled);
     app.set_keyboard_ok(keyboard_status_ok());
     apply_initial_target(store, &mut app);
     let settings = EngineSettings {
@@ -307,15 +306,6 @@ fn handle_action(
             {
                 *flash_rx = Some(receiver);
             }
-        }
-        Action::Sync => {
-            app.toggle_sync(store);
-        }
-        Action::SyncPerLight => {
-            // TODO: sync por luz requiere un flag enabled por Light en el store.
-            let message = "sync por luz: próximamente".to_string();
-            app.toast = Some(message.clone());
-            app.push_log(message);
         }
         Action::Log => {
             app.toggle_logs();

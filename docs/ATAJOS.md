@@ -45,8 +45,6 @@ cada modo no se pisan con las de otro: en el filtro, `q` escribe `q`, no sale.
 | `s` | Abre la grilla de escenas |
 | `1`..`9` | Aplica el preset correspondiente |
 | `f` | Flash |
-| `y` | Sincroniza el objetivo |
-| `Y` | Sincroniza luz por luz |
 | `l` | Muestra / oculta el log |
 | `h` | Oculta la luz de la lista |
 | `r` | Renombra la luz |
@@ -138,7 +136,6 @@ Lista cerrada. Si no está acá, no existe:
 | `temp+` | Sube temperatura |
 | `temp-` | Baja temperatura |
 | `flash` | Flash |
-| `sync-toggle` | Alterna el sync |
 | `preset:1`..`preset:9` | Aplica el preset N |
 
 Nada de `next`, `prev`, `set` ni colores sueltos: para eso están los otros
@@ -197,7 +194,11 @@ Todo con `scripts/install-sway.sh`:
 El bloque está delimitado por marcadores, así que reinstalar reemplaza lo anterior
 en lugar de duplicarlo, y `--remove` borra solo ese tramo.
 
-## 5. Watcher / sync en segundo plano
+## 5. Watcher en segundo plano
+
+`openwiz-bg.sh` lanza **solo** `openwiz watch` (notificaciones críticas). El sync
+con el teclado ya no se inicia automáticamente: quedó como comando manual opt-in
+(`openwiz sync`) y no está expuesto en la TUI ni en rolight.
 
 El arranque del watcher está **comentado** hasta habilitarlo: no se ejecuta solo al
 entrar a la sesión. Para activarlo, descomentá el bloque correspondiente en la
@@ -208,5 +209,6 @@ config de Sway (el que llama a `scripts/openwiz-bg.sh`) y recargá con
 scripts/openwiz-bg.sh
 ```
 
-Mientras esté comentado, el sync y las actualizaciones en segundo plano no corren;
-la TUI y los atajos funcionan igual, pero contra el último estado leído.
+Mientras esté comentado, el watcher y las actualizaciones en segundo plano no
+corren; la TUI y los atajos funcionan igual, pero contra el último estado leído.
+El sync, si se quiere, se corre a mano con `openwiz sync`.

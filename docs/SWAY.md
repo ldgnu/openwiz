@@ -38,7 +38,7 @@ bindsym $mod+$alt+f exec --no-startup-id /home/ldgnu/.local/bin/openwiz key flas
 bindsym $mod+$alt+Return exec --no-startup-id foot -a openwiz -e /home/ldgnu/.local/bin/openwiz
 bindsym --whole-window $mod+$alt+button4 exec --no-startup-id /home/ldgnu/.local/bin/openwiz --quiet dim +2
 bindsym --whole-window $mod+$alt+button5 exec --no-startup-id /home/ldgnu/.local/bin/openwiz --quiet dim -2
-# exec_always --no-startup-id /home/ldgnu/.local/bin/openwiz-bg.sh   # activar cuando se habiliten alertas/sync (el dueño pidió no encender la luz hasta mañana)
+# exec_always --no-startup-id /home/ldgnu/.local/bin/openwiz-bg.sh   # activar cuando se habiliten las alertas (el dueño pidió no encender la luz hasta mañana)
 # <<< openwiz <<<
 ```
 
@@ -94,8 +94,8 @@ Variables útiles: `SWAY_CONFIG` (otro config), `OPENWIZ_BIN`,
 ## Estado actual
 
 - Bloque instalado y validado en esta máquina (`sway --validate` pasó).
-- El watcher/sync quedó **comentado** a pedido del dueño; no se enciende la luz
-  sola al iniciar sesión.
+- El watcher quedó **comentado** a pedido del dueño; no se enciende la luz
+  sola al iniciar sesión. El sync con el teclado ya no se inicia solo: es manual.
 - Para activarlo: descomentá la línea `exec_always ... openwiz-bg.sh` del bloque
   o corré a mano:
 
@@ -103,8 +103,9 @@ Variables útiles: `SWAY_CONFIG` (otro config), `OPENWIZ_BIN`,
 ~/.local/bin/openwiz-bg.sh
 ```
 
-- `openwiz-bg.sh --stop` mata el grupo de procesos completo (watch/sync y sus
-  hijos, incluido `dbus-monitor`) y `--restart` reinicia. El lock `bg.lock` no
+- `openwiz-bg.sh --stop` mata el grupo de procesos completo (watch y sus
+  hijos, incluido `dbus-monitor`; también un `sync` viejo si estaba en el
+  pidfile) y `--restart` reinicia. El lock `bg.lock` no
   se hereda en los hijos (`9>&-`); si quedó un lock huérfano, el script detecta
   al que lo retiene y lo mata antes de reintentar.
 

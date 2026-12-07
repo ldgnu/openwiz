@@ -13,7 +13,7 @@ use crate::{
     tui::app::{App, Modal, preset_rgb},
 };
 
-pub const FOOTER: &str = "j/k mover · espacio on/off · ←/→ brillo · c color · t temp · s escenas · 1-9 presets · g alcance · a todas · d descubrir · r renombrar · / filtrar · h ocultar · f flash · y sync · l log · Tab foco · ? ayuda · q salir";
+pub const FOOTER: &str = "j/k mover · espacio on/off · ←/→ brillo · c color · t temp · s escenas · 1-9 presets · g alcance · a todas · d descubrir · r renombrar · / filtrar · h ocultar · f flash · l log · Tab foco · ? ayuda · q salir";
 
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
@@ -39,9 +39,8 @@ pub fn render(frame: &mut Frame, app: &App) {
     .split(area);
 
     let header = format!(
-        "openwiz · Alcance: {} · SYNC: {} · teclado: {}",
+        "openwiz · Alcance: {} · teclado: {}",
         app.target_label(),
-        if app.sync_enabled { "ON" } else { "OFF" },
         if app.keyboard_ok { "OK" } else { "—" }
     );
     frame.render_widget(
@@ -493,11 +492,11 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Line::from("Global: q salir · ? cerrar · Tab foco · g alcance · a todas"),
         Line::from("Lista: j/k ↑/↓ mover · Home/End · / filtrar · h ocultar"),
         Line::from("Control: espacio on/off · ←/→ brillo · 1-9 presets"),
-        Line::from("Color: c editor · f flash · y sync"),
+        Line::from("Color: c editor · f flash"),
         Line::from("Temp: t entrar · ←/→ ±100K · Shift ±500K · Esc salir"),
         Line::from("Escenas: s selector"),
         Line::from(""),
-        Line::from("Otras: d descubrir · r renombrar · l log · Y sync por luz (próximamente)"),
+        Line::from("Otras: d descubrir · r renombrar · l log"),
         Line::from("? o Esc cierra esta ayuda"),
     ];
     frame.render_widget(
@@ -674,18 +673,15 @@ mod tests {
         assert!(text.contains("a8bb50fa61f9"), "{text}");
     }
     #[test]
-    fn header_reflects_sync_and_keyboard_status() {
+    fn header_reflects_keyboard_status() {
         let mut app = app();
-        app.set_sync_enabled(true);
         app.set_keyboard_ok(true);
         let text = render_text(&app, 100, 30);
-        assert!(text.contains("SYNC: ON"), "{text}");
         assert!(text.contains("teclado: OK"), "{text}");
+        assert!(!text.contains("SYNC"), "{text}");
 
-        app.set_sync_enabled(false);
         app.set_keyboard_ok(false);
         let text = render_text(&app, 100, 30);
-        assert!(text.contains("SYNC: OFF"), "{text}");
         assert!(text.contains("teclado: —"), "{text}");
     }
 

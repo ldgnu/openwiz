@@ -1,7 +1,9 @@
 #!/bin/sh
 # Arranca openwiz en segundo plano para OpenRC/Sway (sin systemd):
 #   - openwiz watch --quiet   (notificaciones críticas)
-#   - openwiz sync --quiet    (sync con teclado AULA/openaula)
+#
+# El sync con el teclado (openaula) ya no se lanza automáticamente: quedó como
+# comando manual opt-in (`openwiz sync`). El pidfile guarda solo el watcher.
 #
 # Uso:
 #   openwiz-bg.sh            arranca (una sola instancia)
@@ -16,7 +18,7 @@
 #
 # Variables para pruebas/entornos: OPENWIZ_BIN (binario), OPENWIZ_BG_RUNTIME
 # (directorio de lock/pids), OPENWIZ_BG_LOG_DIR (directorio del log),
-# OPENWIZ_BG_PATTERN (regex para detectar watcher/sync; por defecto
+# OPENWIZ_BG_PATTERN (regex para detectar watcher o un sync viejo; por defecto
 # `openwiz watch|openwiz sync`).
 set -u
 
@@ -86,7 +88,7 @@ kill_tree() {
 # dbus-monitor viejo que heredó el fd). Resolvemos y reintentamos una vez.
 recover_lock() {
     if live_workers; then
-        log "ya hay watcher/sync vivos; no arranco"
+        log "ya hay watcher (o sync viejo) vivo; no arranco"
         exit 0
     fi
     holder=$(lock_holder)
@@ -207,16 +209,15 @@ start() {
     fi
 
     if live_workers; then
-        log "ya hay watcher/sync vivos; no arranco"
+        log "ya hay watcher (o sync viejo) vivo; no arranco"
         exit 0
     fi
 
     log "arrancando con $OPENWIZ"
     watch_pid=$(launch "$OPENWIZ" watch --quiet)
-    sync_pid=$(launch "$OPENWIZ" sync --quiet)
 
-    printf '%s\n%s\n' "$watch_pid" "$sync_pid" >"$PIDFILE"
-    log "watch pid=$watch_pid sync pid=$sync_pid"
+    printf '%s\n' "$watch_pid" >"$PIDFILE"
+    log "watch pid=$watch_pid"
 }
 
 restart() {

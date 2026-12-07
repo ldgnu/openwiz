@@ -65,7 +65,6 @@ openwiz on --light escritorio
 openwiz dim -20
 openwiz color ff8800
 openwiz scene next
-openwiz sync --once
 ```
 
 Comandos disponibles:
@@ -81,15 +80,16 @@ Comandos disponibles:
 | `scene <1-36\|40\|1000\|next\|prev\|nombre>` | Escena por número, nombre o siguiente/anterior. |
 | `alert --level critical\|warning\|info` | Alerta visual (ver abajo). |
 | `watch` | Observa notificaciones D-Bus y dispara alertas. |
-| `sync` | Sincroniza con el estado de openaula. |
 | `lights add\|remove\|rename` | Administra el inventario. |
 | `target [REF\|all\|group:<g>]` | Fija el objetivo por defecto. |
 | `key <acción>` | Ejecuta una acción como si fuera un atajo. |
 
 Globales: `--quiet` para bajar el ruido y `--json` en `list` y `discover`.
 
-`key` acepta `on`, `off`, `toggle`, `dim+`, `dim-`, `temp+`, `temp-`, `flash`,
-`sync-toggle` y `preset:1..9`. Está pensado para enganchar teclas del entorno.
+`key` acepta `on`, `off`, `toggle`, `dim+`, `dim-`, `temp+`, `temp-`, `flash`
+y `preset:1..9`. Está pensado para enganchar teclas del entorno. El antiguo
+`sync-toggle` sigue existiendo solo como forma manual de cambiar el flag
+`[settings.sync] enabled`; no se usa en ningún atajo ni en la TUI.
 
 ## Atajos de TUI
 
@@ -111,7 +111,6 @@ Globales: `--quiet` para bajar el ruido y `--json` en `list` y `discover`.
 | `/` | Filtro |
 | `h` | Ocultar de la lista |
 | `f` | Flash |
-| `y` | Sync on/off |
 | `l` | Log |
 
 ## Alertas
@@ -142,20 +141,27 @@ alerta correspondiente respetando el mismo horario. Acepta `--once`,
 `key flash` (por ejemplo `Super+Alt+f`) también respeta el horario: de día solo
 titila el teclado; de noche titila teclado y foco.
 
-## Sync con teclado
+## Sync con teclado (manual, opt-in)
 
-`sync` lee `~/.config/openaula/state.json` cada 200 ms y refleja el estado en las
-luces: brillo 0 apaga, 1..5 mapea a 20..100, y el RGB se aplica en modo sólido.
-Tiene anti-eco de 500 ms para no pelearse con los cambios propios.
+El sync está **apagado por defecto y no se inicia solo**: no lo lanza
+`openwiz-bg.sh`, no está en la TUI ni en rolight. Es una herramienta manual para
+quien quiera reflejar el estado de openaula en las luces.
+
+`openwiz sync` lee `~/.config/openaula/state.json` cada 200 ms y refleja el estado
+en las luces: brillo 0 apaga, 1..5 mapea a 20..100, y el RGB se aplica en modo
+sólido. Tiene anti-eco de 500 ms para no pelearse con los cambios propios.
 
 ```sh
-openwiz sync                 # sigue el estado
+openwiz sync                 # sigue el estado (solo cuando lo ejecutás a mano)
 openwiz sync --once          # una pasada y sale
 openwiz sync --reverse       # openaula sigue a las luces
 openwiz sync --force --light escritorio
 ```
 
-La ruta del estado se puede cambiar con `OPENWIZ_OPENAULA_STATE`.
+Para habilitarlo hay que activar el flag manualmente con
+`openwiz key sync-toggle` (alterna `[settings.sync] enabled`) o editando
+`~/.config/openwiz/config.toml`. La ruta del estado se puede cambiar con
+`OPENWIZ_OPENAULA_STATE`.
 
 ## Configuración y backups
 
@@ -201,9 +207,9 @@ defecto y se avisa por `stderr`.
 - **Una luz no responde**: el comando sale con 4. Revisá que esté en la misma
   red, que `list` la muestre y que no esté bloqueada por el router.
 - **Las alertas no titilan el teclado**: revisá que `openaula` esté en PATH y el teclado conectado. Si falta, la alerta de luces sigue funcionando; no es un error fatal. El que sale con 6 si no encuentra `dbus-monitor` es `openwiz watch`.
-- **El sync no hace nada**: revisá que exista `~/.config/openaula/state.json`
-  (o `OPENWIZ_OPENAULA_STATE`), probá `openwiz sync --once` y confirmá que el
-  watcher en segundo plano esté corriendo.
+- **El sync no hace nada**: solo corre si lo lanzás a mano. Revisá que exista
+  `~/.config/openaula/state.json` (o `OPENWIZ_OPENAULA_STATE`) y probá
+  `openwiz sync --once`; no hay watcher de sync en segundo plano.
 - **Lock ocupado (3)**: hay otra instancia usando el mismo recurso; esperá a que
   termine o cerrá el proceso anterior.
 
@@ -216,7 +222,7 @@ make lint       # fmt --check + clippy -D warnings
 make watch      # scripts/dev-rebuild.sh
 make install-user
 make sway       # scripts/install-sway.sh
-scripts/install-sway.sh --with-bg   # activa watcher/sync en Sway
+scripts/install-sway.sh --with-bg   # activa el watcher en Sway
 ```
 
 ## Licencia
