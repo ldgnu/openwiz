@@ -393,14 +393,28 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
         sections[2],
     );
 
-    let temp = app.current_temp(&light.mac);
-    let ratio = ((f64::from(temp) - 2200.0) / (6500.0 - 2200.0)).clamp(0.0, 1.0);
-    let temp_gauge = Gauge::default()
-        .block(Block::default().borders(Borders::ALL).title("Temp"))
-        .gauge_style(Style::default().fg(Color::Blue))
-        .ratio(ratio)
-        .label(format!("{temp} K"));
-    frame.render_widget(temp_gauge, sections[3]);
+    match app.display_temp(&light.mac) {
+        Some(temp) => {
+            let ratio = ((f64::from(temp) - 2200.0) / (6500.0 - 2200.0)).clamp(0.0, 1.0);
+            let temp_gauge = Gauge::default()
+                .block(Block::default().borders(Borders::ALL).title("Temp"))
+                .gauge_style(Style::default().fg(Color::Blue))
+                .ratio(ratio)
+                .label(format!("{temp} K"));
+            frame.render_widget(temp_gauge, sections[3]);
+        }
+        None => {
+            let line = Line::from(vec![
+                Span::styled("—", Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw("  "),
+                Span::styled("modo color", Style::default().fg(Color::DarkGray)),
+            ]);
+            frame.render_widget(
+                Paragraph::new(line).block(Block::default().borders(Borders::ALL).title("Temp")),
+                sections[3],
+            );
+        }
+    }
 
     let scene = match light
         .confirmed
@@ -539,7 +553,7 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 mod tests {
     use super::*;
     use crate::{
-        engine::LightState,
+        engine::{Desired, LightState},
         tui::app::{App, LightMeta},
     };
     use ratatui::{Terminal, backend::TestBackend};
@@ -604,6 +618,38 @@ mod tests {
         let text = render_text(&app(), 40, 10);
         assert!(text.contains("terminal muy chica"), "{text}");
     }
+    #[test]
+    fn temp_section_shows_confirmed_kelvin() {
+        let text = render_text(&app(), 100, 30);
+        assert!(section_row(&text, "Temp").contains("2700 K"), "{text}");
+    }
+
+    #[test]
+    fn temp_section_marks_color_mode_instead_of_fake_kelvin() {
+        let mut app = app();
+        app.lights[0].confirmed = Some(crate::proto::Pilot {
+            r: Some(255),
+            g: Some(0),
+            b: Some(0),
+            dimming: Some(70),
+            ..Default::default()
+        });
+        app.lights[0].desired = Some(Desired::Color(255, 0, 0));
+        let text = render_text(&app, 100, 30);
+        let section = section_row(&text, "Temp");
+        assert!(section.contains('—'), "{section}");
+        assert!(section.contains("modo color"), "{section}");
+        assert!(!text.contains("4000 K"), "{text}");
+    }
+
+    fn section_row(text: &str, title: &str) -> String {
+        let rows: Vec<&str> = text.lines().collect();
+        let Some(index) = rows.iter().position(|row| row.contains(title)) else {
+            return String::new();
+        };
+        rows.get(index + 1).copied().unwrap_or_default().to_string()
+    }
+
     #[test]
     fn renders_color_modal() {
         let mut app = app();

@@ -37,6 +37,8 @@ pub struct LightMeta {
     pub cct_range: Option<[u16; 2]>,
     pub model: Option<String>,
     pub fw_version: Option<String>,
+    /// Último temp visto en esta luz; sirve de arranque al volver a modo temperatura.
+    pub last_temp: Option<u16>,
 }
 impl LightMeta {
     pub fn from_light(light: &Light) -> Self {
@@ -50,6 +52,7 @@ impl LightMeta {
             cct_range: light.capabilities.cct_range,
             model: light.model.clone(),
             fw_version: light.fw_version.clone(),
+            last_temp: None,
         }
     }
 }
@@ -66,6 +69,7 @@ impl Default for LightMeta {
             cct_range: Some([2200, 6500]),
             model: None,
             fw_version: None,
+            last_temp: None,
         }
     }
 }
@@ -216,6 +220,7 @@ impl App {
             pending_brightness: None,
             target_pending: None,
         };
+        app.remember_initial_temps();
         app.ensure_selected();
         app
     }
@@ -550,19 +555,52 @@ impl App {
             .unwrap_or(50)
     }
 
-    pub fn current_temp(&self, mac: &str) -> u16 {
+    /// Temp real para mostrar en la sección "Temp": `None` cuando la luz está
+    /// en RGB/escena y el dispositivo no reporta temperatura.
+    pub fn display_temp(&self, mac: &str) -> Option<u16> {
         self.lights
             .iter()
             .find(|light| light.mac == mac)
-            .map(|light| match light.desired {
-                Some(Desired::Temp(value)) => value,
-                _ => light
-                    .confirmed
-                    .as_ref()
-                    .and_then(|pilot| pilot.temp)
-                    .unwrap_or(4000),
+            .and_then(|light| match light.desired {
+                Some(Desired::Temp(value)) => Some(value),
+                _ => light.confirmed.as_ref().and_then(|pilot| pilot.temp),
             })
+    }
+
+    /// Temp con la que arranca el modo temperatura (`t`): la confirmada, la
+    /// última recordada para la luz o un neutro de 4000 K.
+    pub fn temp_start(&self, mac: &str) -> u16 {
+        self.confirmed_temp(mac)
+            .or_else(|| self.meta_for(mac).last_temp)
             .unwrap_or(4000)
+    }
+
+    fn confirmed_temp(&self, mac: &str) -> Option<u16> {
+        self.lights
+            .iter()
+            .find(|light| light.mac == mac)
+            .and_then(|light| light.confirmed.as_ref().and_then(|pilot| pilot.temp))
+    }
+
+    fn remember_temp(&mut self, mac: &str, temp: u16) {
+        self.meta.entry(mac.to_string()).or_default().last_temp = Some(temp);
+    }
+
+    fn remember_initial_temps(&mut self) {
+        let seen: Vec<(String, u16)> = self
+            .lights
+            .iter()
+            .filter_map(|light| {
+                let temp = match light.desired {
+                    Some(Desired::Temp(value)) => Some(value),
+                    _ => light.confirmed.as_ref().and_then(|pilot| pilot.temp),
+                };
+                temp.map(|temp| (light.mac.clone(), temp))
+            })
+            .collect();
+        for (mac, temp) in seen {
+            self.remember_temp(&mac, temp);
+        }
     }
 
     pub fn plan_brightness(&self, delta: i32) -> Vec<(String, u8)> {
@@ -598,8 +636,10 @@ impl App {
             .into_iter()
             .map(|mac| {
                 let (min, max) = self.temp_bounds(&mac);
-                let value = (i32::from(self.current_temp(&mac)) + delta)
-                    .clamp(i32::from(min), i32::from(max)) as u16;
+                let base = self
+                    .display_temp(&mac)
+                    .unwrap_or_else(|| self.temp_start(&mac));
+                let value = (i32::from(base) + delta).clamp(i32::from(min), i32::from(max)) as u16;
                 (mac, value)
             })
             .collect()
@@ -964,8 +1004,16 @@ impl App {
     }
 
     pub fn apply_light_state(&mut self, state: LightState) {
-        if let Some(existing) = self.lights.iter_mut().find(|light| light.mac == state.mac) {
+        let temp_seen = match state.desired {
+            Some(Desired::Temp(value)) => Some(value),
+            _ => state.confirmed.as_ref().and_then(|pilot| pilot.temp),
+        };
+        let mac = state.mac.clone();
+        if let Some(existing) = self.lights.iter_mut().find(|light| light.mac == mac) {
             *existing = state;
+        }
+        if let Some(temp) = temp_seen {
+            self.remember_temp(&mac, temp);
         }
         self.ensure_selected();
     }
@@ -985,6 +1033,9 @@ impl App {
         if let Some(light) = self.lights.iter_mut().find(|light| light.mac == mac) {
             light.desired = Some(desired);
             light.pending = true;
+        }
+        if let Desired::Temp(temp) = desired {
+            self.remember_temp(mac, temp);
         }
     }
 
@@ -1093,6 +1144,7 @@ mod tests {
             cct_range: Some([2200, 6500]),
             model: None,
             fw_version: None,
+            last_temp: None,
         }
     }
 
@@ -1169,6 +1221,73 @@ mod tests {
         assert_eq!(app.plan_temp(100)[0].1, 6500);
         app.lights[0].desired = Some(Desired::Temp(2210));
         assert_eq!(app.plan_temp(-100)[0].1, 2200);
+    }
+
+    #[test]
+    fn display_temp_is_none_in_color_mode() {
+        let mut app = app();
+        app.lights[0].confirmed = Some(crate::proto::Pilot {
+            r: Some(255),
+            g: Some(0),
+            b: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(app.display_temp("a8bb50fa61f0"), None);
+        app.lights[0].desired = Some(Desired::Temp(3100));
+        assert_eq!(app.display_temp("a8bb50fa61f0"), Some(3100));
+        assert_eq!(app.display_temp("no-existe"), None);
+    }
+
+    #[test]
+    fn temp_start_uses_last_remembered_temp_in_color_mode() {
+        let mut app = app();
+        assert_eq!(app.temp_start("a8bb50fa61f0"), 4000);
+        app.meta.get_mut("a8bb50fa61f0").unwrap().last_temp = Some(3000);
+        app.apply_light_state(LightState {
+            confirmed: Some(crate::proto::Pilot {
+                r: Some(255),
+                g: Some(0),
+                b: Some(0),
+                ..Default::default()
+            }),
+            ..state("a8bb50fa61f0", "Foco")
+        });
+        assert_eq!(app.display_temp("a8bb50fa61f0"), None);
+        assert_eq!(app.temp_start("a8bb50fa61f0"), 3000);
+        assert_eq!(app.plan_temp(-100)[0].1, 2900);
+    }
+
+    #[test]
+    fn temp_is_remembered_from_desired_events_and_startup() {
+        let mut app = app();
+        app.adjust_temp(100);
+        assert!(matches!(app.lights[0].desired, Some(Desired::Temp(_))));
+        assert_eq!(app.meta_for("a8bb50fa61f0").last_temp, Some(4100));
+
+        app.apply_light_state(LightState {
+            confirmed: Some(crate::proto::Pilot {
+                temp: Some(2900),
+                ..Default::default()
+            }),
+            desired: None,
+            ..state("a8bb50fa61f0", "Foco")
+        });
+        assert_eq!(app.meta_for("a8bb50fa61f0").last_temp, Some(2900));
+        assert_eq!(app.temp_start("a8bb50fa61f0"), 2900);
+
+        let mut map = HashMap::new();
+        map.insert("a8bb50fa61f0".to_string(), meta(None, "sala"));
+        let restored = App::new(
+            vec![LightState {
+                confirmed: Some(crate::proto::Pilot {
+                    temp: Some(2700),
+                    ..Default::default()
+                }),
+                ..state("a8bb50fa61f0", "Foco")
+            }],
+            map,
+        );
+        assert_eq!(restored.meta_for("a8bb50fa61f0").last_temp, Some(2700));
     }
 
     #[test]
